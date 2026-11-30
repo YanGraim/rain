@@ -590,22 +590,24 @@ mod end_to_end {
         let catalog = Catalog::en().unwrap();
         let report = scan(&e, &["sys.logs"], &catalog);
         let preview = dry_run(&e, &report, &s.home);
-        // The dry run created the log folder: it must never be offered.
+        // A scan made after the dry run, when the log folder exists: the log
+        // folder is refused as Protected, and the logs root is not an item.
+        let after = scan(&e, &["sys.logs"], &catalog);
         assert!(s.home.join("Library/Logs/Rain").exists(), "the log exists");
         assert!(
-            report
-                .items
-                .iter()
-                .all(|i| !i.path.ends_with("Library/Logs/Rain")),
-            "the log folder must not be offered"
+            after.items.iter().all(
+                |i| !i.path.ends_with("Library/Logs/Rain") && !i.path.ends_with("Library/Logs")
+            ),
+            "neither the log folder nor its root is offered"
         );
-        // The root that holds it is not an item either.
         assert!(
-            report
-                .items
+            after
+                .skipped
                 .iter()
-                .all(|i| !i.path.ends_with("Library/Logs")),
-            "the logs root must not be offered"
+                .any(|k| k.path.ends_with("Library/Logs/Rain")
+                    && k.reason == rain_core::walk::SkipReason::Protected),
+            "the log folder is skipped as protected: {:?}",
+            after.skipped
         );
         let out = real(&e, &catalog, &report, &preview, &s.home, "", false).unwrap();
         assert!(out.contains("Moved 1 items"), "{out}");
