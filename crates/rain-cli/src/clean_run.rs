@@ -590,6 +590,15 @@ mod end_to_end {
         let catalog = Catalog::en().unwrap();
         let report = scan(&e, &["sys.logs"], &catalog);
         let preview = dry_run(&e, &report, &s.home);
+        // The dry run created the log folder: it must never be offered.
+        assert!(s.home.join("Library/Logs/Rain").exists(), "the log exists");
+        assert!(
+            report
+                .items
+                .iter()
+                .all(|i| !i.path.ends_with("Library/Logs/Rain")),
+            "the log folder must not be offered"
+        );
         let out = real(&e, &catalog, &report, &preview, &s.home, "", false).unwrap();
         assert!(out.contains("Moved 1 items"), "{out}");
         assert!(!s.home.join("Library/Logs/app").exists());
