@@ -599,6 +599,14 @@ mod end_to_end {
                 .all(|i| !i.path.ends_with("Library/Logs/Rain")),
             "the log folder must not be offered"
         );
+        // The root that holds it is not an item either.
+        assert!(
+            report
+                .items
+                .iter()
+                .all(|i| !i.path.ends_with("Library/Logs")),
+            "the logs root must not be offered"
+        );
         let out = real(&e, &catalog, &report, &preview, &s.home, "", false).unwrap();
         assert!(out.contains("Moved 1 items"), "{out}");
         assert!(!s.home.join("Library/Logs/app").exists());
