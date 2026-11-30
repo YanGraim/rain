@@ -284,6 +284,7 @@ fn clean_output(
         &plan,
         args.min_age_days,
         user_paths,
+        &mut std::io::stdin().lock(),
     )
 }
 

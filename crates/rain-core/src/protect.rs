@@ -707,6 +707,8 @@ mod list_tests {
         "~/Library/Caches/docker-secrets-engine",
         // FR-001 (6.4)
         "~/Library/Caches/pypoetry/virtualenvs",
+        // ADR 0006 §5: the cleaning log is never a candidate.
+        "~/Library/Logs/Rain",
     ];
 
     /// Splits text into tokens that each match one spelling in `EQUIVALENT`
@@ -892,10 +894,22 @@ mod list_tests {
             "~/Library/Developer/Xcode/DerivedData/App-abc",
         ] {
             assert!(!list.is_protected(&p(free)), "{free}");
-            if free != "~/Library/Caches" {
+            // ~/Library/Logs holds the cleaning log (protected), so the root
+            // contains a protected folder; the rule still scans it and refuses
+            // that child (ADR 0006 §5).
+            if free != "~/Library/Caches" && free != "~/Library/Logs" {
                 assert!(!list.contains_protected(&p(free)), "{free}");
             }
         }
+    }
+
+    // ADR 0006 §5: the cleaning log folder is refused as a candidate.
+    #[test]
+    fn the_cleaning_log_folder_is_protected_and_its_root_is_not() {
+        let list = list();
+        assert!(list.is_protected(&p("~/Library/Logs/Rain")));
+        assert!(list.is_protected(&p("~/Library/Logs/Rain/clean.jsonl")));
+        assert!(!list.is_protected(&p("~/Library/Logs/OtherApp")));
     }
 
     // FR-007

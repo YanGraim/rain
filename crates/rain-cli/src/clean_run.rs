@@ -92,8 +92,11 @@ fn accepted(answer: &str) -> bool {
 
 /// Asks, one by one, for each item that needs a confirmation. Returns the ids
 /// the user accepted, and those accepted for medium and high risk.
-fn ask(plan: &Plan, catalog: &Catalog) -> Result<(Vec<ItemId>, Selection), CliError> {
-    let mut input = io::stdin().lock();
+fn ask(
+    plan: &Plan,
+    catalog: &Catalog,
+    input: &mut dyn BufRead,
+) -> Result<(Vec<ItemId>, Selection), CliError> {
     let mut accepted_ids = Vec::new();
     let mut confirmed = Vec::new();
     let mut confirmed_high = Vec::new();
@@ -170,6 +173,7 @@ pub fn real_run(
     preview: &Plan,
     min_age_days: u32,
     user_paths: Vec<PathBuf>,
+    input: &mut dyn BufRead,
 ) -> Result<String, CliError> {
     // 1. The Trash must open before anything is asked.
     let trash_path = home.join(".Trash");
@@ -177,7 +181,7 @@ pub fn real_run(
     check_trash(&trash, catalog)?;
 
     // 2. Ask for each item that needs a confirmation.
-    let (accepted_ids, selection) = ask(preview, catalog)?;
+    let (accepted_ids, selection) = ask(preview, catalog, input)?;
     if accepted_ids.is_empty() {
         return Err(CliError::Runtime(
             catalog.get(MessageKey::CleanNoneConfirmed).to_owned(),
@@ -434,5 +438,324 @@ mod tests {
                 assert!(!catalog.get(key).is_empty(), "{locale:?} {key:?}");
             }
         }
+    }
+}
+
+/// End to end on a real folder inside a tempdir: scan, dry run, confirm, the
+/// gate, the executor and the real Trash. Nothing outside the tempdir is read
+/// or moved (the Trash is `<tempdir>/home/.Trash`).
+#[cfg(test)]
+mod end_to_end {
+    // Throwaway homes and Trash folders inside a tempdir only.
+    #![allow(clippy::disallowed_methods)]
+
+    use super::*;
+    use crate::{run_scan, ScanArgs, SystemClock};
+    use rain_core::messages::Catalog;
+    use rain_core::model::ScanReport;
+    use rain_core::tools::NoTools;
+    use rain_platform::{FakePlatform, Os};
+    use std::io::Cursor;
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    use std::sync::atomic::AtomicBool;
+
+    struct Sandbox {
+        _dir: tempfile::TempDir,
+        home: PathBuf,
+    }
+
+    fn sandbox() -> Sandbox {
+        // Inside the repo's git-ignored `target/`: the system temp dir sits
+        // behind `/private` and the scan refuses it as a home.
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/clean-e2e");
+        std::fs::create_dir_all(&base).unwrap();
+        let dir = tempfile::Builder::new().tempdir_in(&base).unwrap();
+        let home = std::fs::canonicalize(dir.path()).unwrap().join("home");
+        std::fs::create_dir(&home).unwrap();
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(home.join(".Trash"))
+            .unwrap();
+        std::fs::create_dir_all(home.join("Library/Logs")).unwrap();
+        std::fs::create_dir_all(home.join("Library/Caches")).unwrap();
+        Sandbox { _dir: dir, home }
+    }
+
+    fn write(p: &Path, bytes: usize) {
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, vec![b'x'; bytes]).unwrap();
+    }
+
+    /// Low risk: a log folder. Medium: a Go module cache entry. High: an Xcode
+    /// archive (needs Xcode closed, which cannot be checked yet: skipped).
+    fn fixtures(h: &Path) {
+        write(&h.join("Library/Logs/app/run.log"), 4096);
+        write(&h.join("go/pkg/mod/cache/x"), 4096);
+        write(
+            &h.join("Library/Developer/Xcode/Archives/2024-01-01/App.xcarchive/blob"),
+            4096,
+        );
+    }
+
+    fn platform(home: &Path, root: bool) -> FakePlatform {
+        FakePlatform {
+            home: Some(home.to_path_buf()),
+            root,
+            os: Os::Macos,
+        }
+    }
+
+    fn env<'a>(p: &'a FakePlatform) -> Env<'a> {
+        Env {
+            platform: p,
+            fs: &rain_core::fs::StdFs,
+            clock: &SystemClock,
+            tools: &NoTools,
+            cwd: PathBuf::from("/"),
+        }
+    }
+
+    fn scan(env: &Env, rules: &[&str], catalog: &Catalog) -> ScanReport {
+        let args = ScanArgs {
+            rules: rules.iter().map(|r| r.to_string()).collect(),
+            paths: Vec::new(),
+            min_age_days: 0,
+            json: false,
+        };
+        run_scan(&args, env, catalog, &AtomicBool::new(false)).unwrap()
+    }
+
+    /// The dry run of `report` with every item selected, recorded in the log.
+    fn dry_run(env: &Env, report: &ScanReport, home: &Path) -> Plan {
+        let protect = ProtectList::builtin(env.platform)
+            .unwrap()
+            .with_identities(env.fs);
+        let ctx = BuildContext {
+            fs: env.fs,
+            protect: &protect,
+            clock: env.clock,
+            home,
+        };
+        let all = Selection {
+            ids: report.items.iter().map(|i| i.id).collect(),
+            ..Selection::default()
+        };
+        let plan = Plan::build(report, &all, Confirmations::Preview, &ctx).unwrap();
+        record_dry_run(env, &plan);
+        plan
+    }
+
+    fn real(
+        env: &Env,
+        catalog: &Catalog,
+        report: &ScanReport,
+        preview: &Plan,
+        home: &Path,
+        answers: &str,
+        cancel: bool,
+    ) -> Result<String, CliError> {
+        let protect = ProtectList::builtin(env.platform)
+            .unwrap()
+            .with_identities(env.fs);
+        real_run(
+            env,
+            catalog,
+            &AtomicBool::new(cancel),
+            report,
+            &protect,
+            home,
+            preview,
+            0,
+            Vec::new(),
+            &mut Cursor::new(answers.as_bytes().to_vec()),
+        )
+    }
+
+    fn log_events(home: &Path) -> Vec<String> {
+        let text = std::fs::read_to_string(home.join("Library/Logs/Rain/clean.jsonl")).unwrap();
+        text.lines()
+            .filter_map(|l| {
+                let v: serde_json::Value = serde_json::from_str(l).ok()?;
+                Some(v["event"].as_str()?.to_owned())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_low_risk_item_moves_to_the_trash_and_the_log_records_it() {
+        let s = sandbox();
+        fixtures(&s.home);
+        let p = platform(&s.home, false);
+        let e = env(&p);
+        let catalog = Catalog::en().unwrap();
+        let report = scan(&e, &["sys.logs"], &catalog);
+        let preview = dry_run(&e, &report, &s.home);
+        let out = real(&e, &catalog, &report, &preview, &s.home, "", false).unwrap();
+        assert!(out.contains("Moved 1 items"), "{out}");
+        assert!(!s.home.join("Library/Logs/app").exists());
+        assert!(
+            s.home.join(".Trash/app").exists(),
+            "moved under its own name"
+        );
+        assert!(
+            s.home.join("Library/Logs/Rain").exists(),
+            "the cleaning log folder is never moved"
+        );
+        let events = log_events(&s.home);
+        for e in [
+            "plan_created",
+            "run_started",
+            "item_started",
+            "item_trashed",
+            "run_finished",
+        ] {
+            assert!(events.iter().any(|x| x == e), "missing {e}: {events:?}");
+        }
+    }
+
+    #[test]
+    fn a_medium_item_is_left_when_the_user_does_not_confirm() {
+        let s = sandbox();
+        fixtures(&s.home);
+        let p = platform(&s.home, false);
+        let e = env(&p);
+        let catalog = Catalog::en().unwrap();
+        let report = scan(&e, &["pkg.go-mod"], &catalog);
+        let preview = dry_run(&e, &report, &s.home);
+        let err = real(&e, &catalog, &report, &preview, &s.home, "n\n", false).unwrap_err();
+        assert!(matches!(err, CliError::Runtime(_)));
+        assert!(s.home.join("go/pkg/mod/cache/x").exists(), "nothing moved");
+    }
+
+    #[test]
+    fn a_medium_item_confirmed_moves_and_the_plan_hash_matches_the_dry_run() {
+        let s = sandbox();
+        fixtures(&s.home);
+        let p = platform(&s.home, false);
+        let e = env(&p);
+        let catalog = Catalog::en().unwrap();
+        let report = scan(&e, &["pkg.go-mod"], &catalog);
+        let preview = dry_run(&e, &report, &s.home);
+        real(&e, &catalog, &report, &preview, &s.home, "s\n", false).unwrap();
+        assert!(!s.home.join("go/pkg/mod/cache/x").exists());
+    }
+
+    #[test]
+    fn a_high_item_with_an_app_that_cannot_be_checked_is_left_in_place() {
+        let s = sandbox();
+        fixtures(&s.home);
+        let p = platform(&s.home, false);
+        let e = env(&p);
+        let catalog = Catalog::en().unwrap();
+        let report = scan(&e, &["apple.archives"], &catalog);
+        let preview = dry_run(&e, &report, &s.home);
+        let err = real(&e, &catalog, &report, &preview, &s.home, "s\n", false).unwrap_err();
+        assert_eq!(err.exit_code(), 3, "skipped items end with 3");
+        assert!(s
+            .home
+            .join("Library/Developer/Xcode/Archives/2024-01-01/App.xcarchive")
+            .exists());
+    }
+
+    #[test]
+    fn a_run_whose_items_differ_from_the_dry_run_needs_a_new_dry_run() {
+        let s = sandbox();
+        fixtures(&s.home);
+        let p = platform(&s.home, false);
+        let e = env(&p);
+        let catalog = Catalog::en().unwrap();
+        // The dry run sees the low item and the medium one; the user declines
+        // the medium one now, so the plan changes and needs a new dry run.
+        let both = scan(&e, &["sys.logs", "pkg.go-mod"], &catalog);
+        let preview = dry_run(&e, &both, &s.home);
+        let err = real(&e, &catalog, &both, &preview, &s.home, "n\n", false).unwrap_err();
+        assert!(
+            matches!(&err, CliError::Runtime(m) if m.contains("--dry-run")),
+            "{err:?}"
+        );
+        assert!(s.home.join("Library/Logs/app").exists(), "nothing moved");
+    }
+
+    #[test]
+    fn a_cancelled_run_moves_nothing_and_ends_with_130() {
+        let s = sandbox();
+        fixtures(&s.home);
+        let p = platform(&s.home, false);
+        let e = env(&p);
+        let catalog = Catalog::en().unwrap();
+        let report = scan(&e, &["sys.logs"], &catalog);
+        let preview = dry_run(&e, &report, &s.home);
+        let err = real(&e, &catalog, &report, &preview, &s.home, "", true).unwrap_err();
+        assert_eq!(err.exit_code(), 130);
+        assert!(s.home.join("Library/Logs/app").exists());
+    }
+
+    #[test]
+    fn a_protected_folder_is_never_moved() {
+        let s = sandbox();
+        write(&s.home.join("Library/Caches/CloudKit/keep"), 4096);
+        write(&s.home.join("Library/Caches/rain-e2e-cache/blob"), 4096);
+        let p = platform(&s.home, false);
+        let e = env(&p);
+        let catalog = Catalog::en().unwrap();
+        let report = scan(&e, &["sys.user-caches"], &catalog);
+        let preview = dry_run(&e, &report, &s.home);
+        let _ = real(&e, &catalog, &report, &preview, &s.home, "s\ns\ns\n", false);
+        assert!(
+            s.home.join("Library/Caches/CloudKit/keep").exists(),
+            "protected stays"
+        );
+    }
+
+    #[test]
+    fn a_moved_item_is_restored_by_its_origin_with_the_same_identity() {
+        use std::os::unix::fs::MetadataExt;
+        let s = sandbox();
+        fixtures(&s.home);
+        let origin = s.home.join("Library/Logs/app");
+        let before = std::fs::metadata(&origin).unwrap().ino();
+        let p = platform(&s.home, false);
+        let e = env(&p);
+        let catalog = Catalog::en().unwrap();
+        let report = scan(&e, &["sys.logs"], &catalog);
+        let preview = dry_run(&e, &report, &s.home);
+        real(&e, &catalog, &report, &preview, &s.home, "", false).unwrap();
+        std::fs::rename(s.home.join(".Trash/app"), &origin).unwrap();
+        assert_eq!(std::fs::metadata(&origin).unwrap().ino(), before);
+    }
+
+    #[test]
+    fn a_root_run_is_refused_before_anything_moves() {
+        let s = sandbox();
+        fixtures(&s.home);
+        let p = platform(&s.home, false);
+        let e = env(&p);
+        let catalog = Catalog::en().unwrap();
+        let report = scan(&e, &["sys.logs"], &catalog);
+        let preview = dry_run(&e, &report, &s.home);
+        let root = platform(&s.home, true);
+        let eroot = env(&root);
+        let err = real(&eroot, &catalog, &report, &preview, &s.home, "", false).unwrap_err();
+        assert_eq!(err.exit_code(), 1);
+        assert!(s.home.join("Library/Logs/app").exists());
+    }
+
+    #[test]
+    fn a_denied_trash_is_refused_before_anything_is_asked_or_moved() {
+        let s = sandbox();
+        fixtures(&s.home);
+        std::fs::set_permissions(
+            s.home.join(".Trash"),
+            std::fs::Permissions::from_mode(0o777),
+        )
+        .unwrap();
+        let p = platform(&s.home, false);
+        let e = env(&p);
+        let catalog = Catalog::en().unwrap();
+        let report = scan(&e, &["sys.logs"], &catalog);
+        let preview = dry_run(&e, &report, &s.home);
+        let err = real(&e, &catalog, &report, &preview, &s.home, "", false).unwrap_err();
+        assert_eq!(err.exit_code(), 5);
+        assert!(s.home.join("Library/Logs/app").exists());
     }
 }
