@@ -25,6 +25,11 @@ impl PlatformTools {
 
 impl ToolRunner for PlatformTools {
     fn run(&self, call: &ToolCall, cancel: &AtomicBool) -> Result<ToolOutput, ToolError> {
+        // Read-only (M2): a call that names an item is an action, and is refused
+        // before any process is started.
+        if !call.item_args.is_empty() {
+            return Err(ToolError::Denied);
+        }
         let req = request(call, &self.home);
         self.runner.run(&req, cancel).map(output).map_err(error)
     }
@@ -41,12 +46,7 @@ fn tool(id: ToolId) -> Tool {
 }
 
 fn request(call: &ToolCall, home: &std::path::Path) -> RunRequest {
-    let args: Vec<OsString> = call
-        .args
-        .iter()
-        .map(OsString::from)
-        .chain(call.item_args.iter().map(|a| OsString::from(a.as_str())))
-        .collect();
+    let args: Vec<OsString> = call.args.iter().map(OsString::from).collect();
     RunRequest::new(tool(call.tool).candidates(home), args, call.timeout)
 }
 
@@ -77,7 +77,21 @@ fn error(e: RunError) -> ToolError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rain_core::tools::ItemArg;
     use std::time::Duration;
+
+    #[test]
+    fn a_call_that_names_an_item_is_denied_before_any_process_starts() {
+        let runner = PlatformTools::new(PathBuf::from("/nonexistent-rain-home"));
+        let call = ToolCall {
+            item_args: vec![ItemArg::for_tests("abc")],
+            ..ToolCall::read(ToolId::Podman, &["ps"])
+        };
+        assert_eq!(
+            runner.run(&call, &AtomicBool::new(false)),
+            Err(ToolError::Denied)
+        );
+    }
 
     // Argv is passed literally, binary from the fixed list.
     #[test]

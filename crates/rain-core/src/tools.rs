@@ -27,6 +27,12 @@ pub enum ToolId {
 pub struct ItemArg(String);
 
 impl ItemArg {
+    /// Test-only: nothing in the product builds an item argument in M2.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn for_tests(s: &str) -> Self {
+        Self(s.to_owned())
+    }
+
     pub fn as_str(&self) -> &str {
         &self.0
     }
