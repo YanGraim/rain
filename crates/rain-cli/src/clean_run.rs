@@ -81,7 +81,8 @@ fn run_id() -> String {
     format!("{:x}", now_secs())
 }
 
-/// The answer that accepts an item: `s` or `y`, in any case.
+/// The whole answer, trimmed and lowercased, that accepts an item: `s`, `sim`,
+/// `y`, `yes`, `si` or `sí`. Anything else, an empty answer included, is no.
 fn accepted(answer: &str) -> bool {
     matches!(
         answer.trim().to_lowercase().as_str(),
