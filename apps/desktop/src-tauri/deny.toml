@@ -1,0 +1,102 @@
+# Supply-chain policy for `cargo deny check`.
+
+# The desktop shell ships on macOS only: its policy checks the macOS graph.
+[graph]
+all-features = true
+targets = ["aarch64-apple-darwin", "x86_64-apple-darwin"]
+
+[advisories]
+# Every RustSec advisory (vulnerability, unmaintained, yanked) fails the check.
+yanked = "deny"
+
+[licenses]
+# Permissive licenses compatible with the project's MIT license.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+    # Decided for the desktop shell: MPL-2.0 is file-level copyleft. It comes
+    # only from Tauri's CSS parsing crates (cssparser, selectors, dtoa-short,
+    # option-ext), used unmodified; the shell does not change them.
+    "MPL-2.0",
+]
+confidence-threshold = 0.9
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+# Workspace path dependencies have no version; they are not wildcards.
+allow-wildcard-paths = true
+
+# NFR-006: no network crates. Mirrors scripts/check-no-network.sh; cargo-deny has
+# no prefix globs, so the prefix families list their known members.
+deny = [
+    { crate = "h2" },
+    { crate = "ureq" },
+    { crate = "isahc" },
+    { crate = "surf" },
+    { crate = "attohttpc" },
+    { crate = "minreq" },
+    { crate = "ehttp" },
+    { crate = "awc" },
+    { crate = "axum" },
+    { crate = "warp" },
+    { crate = "tonic" },
+    { crate = "native-tls" },
+    { crate = "socket2" },
+    { crate = "mio" },
+    { crate = "quinn" },
+    { crate = "trust-dns-resolver" },
+    { crate = "hickory-resolver" },
+    { crate = "async-std" },
+    { crate = "async-net" },
+    { crate = "async-io" },
+    { crate = "smol" },
+    { crate = "tokio-rustls" },
+    { crate = "reqwless" },
+    { crate = "ssh2" },
+    { crate = "libssh2-sys" },
+    { crate = "zmq" },
+    { crate = "nng" },
+    { crate = "websocket" },
+    { crate = "tungstenite" },
+    { crate = "tokio-tungstenite" },
+    { crate = "reqwest" },
+    { crate = "reqwest-middleware" },
+    { crate = "hyper" },
+    { crate = "hyper-util" },
+    { crate = "hyper-tls" },
+    { crate = "hyper-rustls" },
+    { crate = "rustls" },
+    { crate = "rustls-native-certs" },
+    { crate = "rustls-pemfile" },
+    { crate = "rustls-webpki" },
+    { crate = "curl" },
+    { crate = "curl-sys" },
+    { crate = "openssl" },
+    { crate = "openssl-sys" },
+    { crate = "actix" },
+    { crate = "actix-web" },
+    { crate = "actix-http" },
+    { crate = "actix-rt" },
+    { crate = "actix-server" },
+    { crate = "libp2p" },
+    { crate = "libp2p-core" },
+    { crate = "libp2p-swarm" },
+    { crate = "libp2p-tcp" },
+]
+
+[[bans.features]]
+crate = "tokio"
+deny = ["net"]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

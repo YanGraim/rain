@@ -1,0 +1,6 @@
+# Supply-chain policy: a package version must be at least one day old before
+# it is installed. Versions published in the last day are not resolved.
+minimumReleaseAge: 1440
+# Only these packages may run their install scripts.
+onlyBuiltDependencies:
+  - esbuild

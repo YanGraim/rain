@@ -110,6 +110,9 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      # pnpm is pinned by `packageManager` in apps/desktop/package.json.
       - name: Install pnpm and dependencies
         working-directory: apps/desktop
         run: |
@@ -129,3 +132,22 @@ jobs:
       - name: Clippy on the Tauri shell
         working-directory: apps/desktop/src-tauri
         run: cargo clippy --locked --all-targets -- -D warnings
+      # The shell has its own lockfile, so the supply-chain checks run on it
+      # too; same pinned tools as the supply-chain job.
+      - name: Install cargo-deny and cargo-audit
+        run: cargo install --locked cargo-deny@0.20.2 cargo-audit@0.22.2
+      - name: cargo deny (shell lockfile, macOS graph)
+        working-directory: apps/desktop/src-tauri
+        run: cargo deny --locked check
+      - name: cargo audit (shell lockfile)
+        working-directory: apps/desktop/src-tauri
+        run: cargo audit
+      # NFR-006 for the shell: no network crate in its macOS normal graph.
+      - name: No network crates in the shell
+        working-directory: apps/desktop/src-tauri
+        run: |
+          if cargo tree --locked --target aarch64-apple-darwin -e normal 2>/dev/null \
+             | grep -E '^(reqwest|hyper|hyper-util|mio|socket2|h2|rustls|openssl|tokio|curl) '; then
+            echo "network crate found in the shell's macOS graph" >&2
+            exit 1
+          fi
