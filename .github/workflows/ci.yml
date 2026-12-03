@@ -100,3 +100,55 @@ jobs:
       - name: No network crates
         shell: bash
         run: ./scripts/check-no-network.sh
+
+  # The desktop shell (apps/desktop): lint, tests and build on macOS only. Its
+  # Rust side is its own workspace (Tauri needs system libraries), so it is
+  # checked here rather than in the main workspace job.
+  desktop:
+    name: desktop (macos-latest)
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      # Node is pinned here; pnpm is pinned by `packageManager` in
+      # apps/desktop/package.json.
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+      - name: Install pnpm and dependencies
+        working-directory: apps/desktop
+        run: |
+          corepack enable
+          pnpm install --frozen-lockfile
+      - name: Lint (type check)
+        working-directory: apps/desktop
+        run: pnpm lint
+      - name: Tests (Vitest)
+        working-directory: apps/desktop
+        run: pnpm test
+      - name: Build the frontend
+        working-directory: apps/desktop
+        run: pnpm build
+      - name: Install toolchain
+        run: rustup toolchain install
+      - name: Clippy on the Tauri shell
+        working-directory: apps/desktop/src-tauri
+        run: cargo clippy --locked --all-targets -- -D warnings
+      # The shell has its own lockfile, so the supply-chain checks run on it
+      # too; same pinned tools as the supply-chain job.
+      - name: Install cargo-deny and cargo-audit
+        run: cargo install --locked cargo-deny@0.20.2 cargo-audit@0.22.2
+      - name: cargo deny (shell lockfile, macOS graph)
+        working-directory: apps/desktop/src-tauri
+        run: cargo deny --locked check
+      - name: cargo audit (shell lockfile)
+        working-directory: apps/desktop/src-tauri
+        run: cargo audit
+      # NFR-006 for the shell: the self-test proves the check fails on a network
+      # crate, then the check runs on both macOS targets of the shell's graph.
+      - name: Self-test of the shell network check
+        run: ./scripts/test-check-shell-no-network.sh
+      - name: No network crates in the shell
+        run: ./scripts/check-shell-no-network.sh
