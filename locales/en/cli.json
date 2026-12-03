@@ -183,7 +183,6 @@
   "help.dry-run": "Only show the plan: nothing is moved or deleted (required for now)",
   "help.item": "Only this item id, as shown by the JSON report (repeatable; default: every item of the preselected rules)",
   "clean.trash-denied": "macOS does not let {app} access the Trash. Give {app} Full Disk Access in System Settings > Privacy & Security, then run it again.",
-  "clean.real-disabled": "rain clean without --dry-run is disabled until the Trash check in Finder is done. Use rain clean --dry-run.",
   "clean.need-dry-run": "Run rain clean --dry-run first: this plan has no dry run in the log.",
   "clean.log-unreadable": "The cleaning log cannot be read, so nothing will be moved. Check the file in ~/Library/Logs/Rain.",
   "clean.confirm-item": "Move {path} to the Trash? [y/N]",

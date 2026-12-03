@@ -183,7 +183,6 @@
   "help.dry-run": "Solo muestra el plan: no se mueve ni se borra nada (obligatorio por ahora)",
   "help.item": "Solo este id de elemento, como aparece en el informe JSON (repetible; por defecto: todos los elementos de las reglas preseleccionadas)",
   "clean.trash-denied": "macOS no deja que {app} acceda a la Papelera. Dale a {app} Acceso total al disco en Ajustes del Sistema > Privacidad y seguridad, y vuelve a ejecutarlo.",
-  "clean.real-disabled": "rain clean sin --dry-run está desactivado hasta la revisión de la Papelera en Finder. Usa rain clean --dry-run.",
   "clean.need-dry-run": "Ejecuta primero rain clean --dry-run: este plan no tiene una prueba en el registro.",
   "clean.log-unreadable": "No se puede leer el registro de limpieza, así que no se moverá nada. Revisa el archivo en ~/Library/Logs/Rain.",
   "clean.confirm-item": "¿Mover {path} a la Papelera? [s/N]",

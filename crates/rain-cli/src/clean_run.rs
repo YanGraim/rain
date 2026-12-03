@@ -1,7 +1,6 @@
 //! `rain clean` for real (ADR 0006 §4 to §7): probe the Trash, ask for each
 //! item that needs it, build the final plan, check the dry-run gate on that
-//! plan, run the executor and report what moved. Off until the Finder check
-//! (`REAL_CLEAN_ENABLED`): `clean_output` refuses the real run before this.
+//! plan, run the executor and report what moved.
 
 use crate::clean_log::{gate_at, plan_created_line, FileCleanLog, Gate};
 use crate::output::escape_for_terminal;
@@ -20,10 +19,6 @@ use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::time::{SystemTime, UNIX_EPOCH};
-
-/// The real run stays off until the Finder check of the Trash is done (the
-/// Yan decides when it is turned on, in its own PR).
-pub const REAL_CLEAN_ENABLED: bool = false;
 
 /// The executor's budget for the entries it reads in one folder.
 const MAX_ENTRIES: usize = 1_000_000;
@@ -423,7 +418,6 @@ mod tests {
         for locale in Locale::ALL {
             let catalog = Catalog::for_locale(*locale).unwrap();
             for key in [
-                MessageKey::CleanRealDisabled,
                 MessageKey::CleanNeedDryRun,
                 MessageKey::CleanLogUnreadable,
                 MessageKey::CleanConfirmItem,
@@ -579,6 +573,39 @@ mod end_to_end {
                 Some(v["event"].as_str()?.to_owned())
             })
             .collect()
+    }
+
+    /// Without `--dry-run` the real run goes on, and the dry-run gate is what
+    /// stops it when the log has no plan: nothing is asked, nothing moves.
+    #[test]
+    fn a_real_clean_with_no_dry_run_in_the_log_is_stopped_by_the_gate() {
+        let s = sandbox();
+        fixtures(&s.home);
+        let p = platform(&s.home, false);
+        let e = env(&p);
+        let catalog = Catalog::en().unwrap();
+        let report = scan(&e, &["sys.logs"], &catalog);
+        let protect = ProtectList::builtin(e.platform)
+            .unwrap()
+            .with_identities(e.fs);
+        let ctx = BuildContext {
+            fs: e.fs,
+            protect: &protect,
+            clock: e.clock,
+            home: &s.home,
+        };
+        let all = Selection {
+            ids: report.items.iter().map(|i| i.id).collect(),
+            ..Selection::default()
+        };
+        let plan = Plan::build(&report, &all, Confirmations::Preview, &ctx).unwrap();
+        let err = real(&e, &catalog, &report, &plan, &s.home, "s\n", false).unwrap_err();
+        assert_eq!(err.exit_code(), 1);
+        assert_eq!(
+            crate::error_message(&err, &catalog),
+            catalog.get(MessageKey::CleanNeedDryRun)
+        );
+        assert!(s.home.join("Library/Logs/app").exists(), "nothing moved");
     }
 
     #[test]

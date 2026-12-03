@@ -183,7 +183,6 @@
   "help.dry-run": "Só mostra o plano: nada é movido nem apagado (obrigatório por enquanto)",
   "help.item": "Só este id de item, como no relatório JSON (repetível; padrão: todos os itens das regras pré-selecionadas)",
   "clean.trash-denied": "Para mover estes itens, o macOS precisa liberar o Acesso Total ao Disco para {app}. Em Ajustes do Sistema > Privacidade e Segurança > Acesso Total ao Disco, ligue a chave ao lado de {app}, feche {app} e abra de novo, e rode o comando outra vez.",
-  "clean.real-disabled": "O rain clean sem --dry-run está desativado até o olhar da Lixeira no Finder. Use rain clean --dry-run.",
   "clean.need-dry-run": "Rode rain clean --dry-run antes: este plano não tem prévia no log.",
   "clean.log-unreadable": "O log de limpeza não pode ser lido, então nada será movido. Confira o arquivo em ~/Library/Logs/Rain.",
   "clean.confirm-item": "Mover {path} para a Lixeira? [s/N]",
