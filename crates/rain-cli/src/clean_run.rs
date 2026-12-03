@@ -3,16 +3,17 @@
 //! plan, run the executor and report what moved.
 
 use crate::clean_log::{gate_at, plan_created_line, FileCleanLog, Gate};
-use crate::output::escape_for_terminal;
+use crate::output::{self, escape_for_terminal};
 use crate::trash::PlatformTrash;
 use crate::{CliError, Env};
 use rain_core::executor::{AppProbe, AppState, Executor, RunRefused, RunReport, Stopped};
 use rain_core::messages::{Catalog, MessageKey};
-use rain_core::model::{ItemId, Risk, ScanReport};
+use rain_core::model::{ItemId, Risk, RuleId, ScanReport};
 use rain_core::plan::{BuildContext, Confirmations, Plan, Selection};
 use rain_core::planner::ResolvedRoots;
 use rain_core::protect::ProtectList;
 use rain_core::rule::RuleContext;
+
 use rain_core::trash::TrashError;
 use rain_platform::Root;
 use std::io::{self, BufRead, Write};
@@ -92,32 +93,41 @@ fn ask(
     catalog: &Catalog,
     input: &mut dyn BufRead,
 ) -> Result<(Vec<ItemId>, Selection), CliError> {
+    // The preview comes first: what will be moved, its size and its risk.
+    print!("{}", output::render_plan_preview(plan, catalog));
     let mut accepted_ids = Vec::new();
     let mut confirmed = Vec::new();
     let mut confirmed_high = Vec::new();
     for item in &plan.items {
-        let key = match item.risk {
-            Risk::Low => {
-                accepted_ids.push(item.id);
-                continue;
-            }
-            Risk::Medium => MessageKey::CleanConfirmItem,
-            Risk::High => MessageKey::CleanConfirmHigh,
-        };
         let path = escape_for_terminal(&item.path.display().to_string());
-        print!("{}", catalog.get(key).replace("{path}", &path));
-        print!(" ");
+        let question = match item.risk {
+            Risk::High => {
+                let consequence = consequence_text(&item.rule, catalog);
+                format!(
+                    "{}\n{}",
+                    catalog
+                        .get(MessageKey::CleanConfirmHigh)
+                        .replace("{path}", &path),
+                    consequence
+                )
+            }
+            Risk::Low | Risk::Medium => catalog
+                .get(MessageKey::CleanConfirmItem)
+                .replace("{path}", &path),
+        };
+        print!("{question} ");
         let _ = io::stdout().flush();
         let mut line = String::new();
         input
             .read_line(&mut line)
             .map_err(|e| CliError::Runtime(e.to_string()))?;
+        // Only an explicit yes counts: an empty answer or end of input is no.
         if accepted(&line) {
             accepted_ids.push(item.id);
-            if item.risk == Risk::High {
-                confirmed_high.push(item.id);
-            } else {
-                confirmed.push(item.id);
+            match item.risk {
+                Risk::Low => {}
+                Risk::Medium => confirmed.push(item.id),
+                Risk::High => confirmed_high.push(item.id),
             }
         }
     }
@@ -127,6 +137,17 @@ fn ask(
         confirmed_high,
     };
     Ok((accepted_ids, selection))
+}
+
+/// What the user loses when an item of `rule` goes, from the rule's
+/// consequence key (spec 003 §2.6). Empty when the rule has none.
+fn consequence_text(rule: &RuleId, catalog: &Catalog) -> String {
+    rain_core::rules::builtin()
+        .iter()
+        .map(|r| r.meta())
+        .find(|m| m.id == *rule)
+        .and_then(|m| catalog.text(m.consequence_key).map(str::to_owned))
+        .unwrap_or_default()
 }
 
 /// The Trash must open and be safe to move into: a denied one is reported
@@ -328,6 +349,20 @@ mod tests {
         let err = check_trash(&PlatformTrash::at(&trash), &catalog).unwrap_err();
         assert_eq!(err.exit_code(), 5);
         assert!(matches!(err, CliError::TrashDenied(_)));
+    }
+
+    #[test]
+    fn a_high_risk_rule_has_a_written_consequence_in_every_language() {
+        for locale in Locale::ALL {
+            let catalog = Catalog::for_locale(*locale).unwrap();
+            let high = rain_core::rules::builtin()
+                .iter()
+                .map(|r| r.meta())
+                .find(|m| m.risk == Risk::High)
+                .expect("a high risk rule");
+            let text = consequence_text(&high.id, &catalog);
+            assert!(!text.is_empty(), "{locale:?} {}", high.id);
+        }
     }
 
     #[test]
@@ -608,6 +643,51 @@ mod end_to_end {
         assert!(s.home.join("Library/Logs/app").exists(), "nothing moved");
     }
 
+    /// Every item asks, low risk included: an empty answer or end of input
+    /// means no, so nothing moves.
+    #[test]
+    fn a_low_risk_item_is_left_when_the_user_does_not_confirm() {
+        let s = sandbox();
+        fixtures(&s.home);
+        let p = platform(&s.home, false);
+        let e = env(&p);
+        let catalog = Catalog::en().unwrap();
+        let report = scan(&e, &["sys.logs"], &catalog);
+        let preview = dry_run(&e, &report, &s.home);
+        for answers in ["", "n\n"] {
+            let err = real(&e, &catalog, &report, &preview, &s.home, answers, false).unwrap_err();
+            assert_eq!(err.exit_code(), 1, "{answers:?}");
+            assert!(
+                s.home.join("Library/Logs/app").exists(),
+                "nothing moved for {answers:?}"
+            );
+        }
+    }
+
+    /// After a finished real run the dry-run gate no longer applies, but
+    /// the confirmation always does: a second run with no answer moves nothing.
+    #[test]
+    fn a_second_real_run_without_confirmation_moves_nothing() {
+        let s = sandbox();
+        fixtures(&s.home);
+        let p = platform(&s.home, false);
+        let e = env(&p);
+        let catalog = Catalog::en().unwrap();
+        let report = scan(&e, &["sys.logs"], &catalog);
+        let preview = dry_run(&e, &report, &s.home);
+        real(&e, &catalog, &report, &preview, &s.home, "s\n", false).unwrap();
+        // A new item appears; the same log now has a finished real run.
+        write(&s.home.join("Library/Logs/second/run.log"), 4096);
+        let report2 = scan(&e, &["sys.logs"], &catalog);
+        let preview2 = dry_run(&e, &report2, &s.home);
+        let err = real(&e, &catalog, &report2, &preview2, &s.home, "", false).unwrap_err();
+        assert_eq!(err.exit_code(), 1);
+        assert!(
+            s.home.join("Library/Logs/second").exists(),
+            "no answer, nothing moved"
+        );
+    }
+
     #[test]
     fn a_low_risk_item_moves_to_the_trash_and_the_log_records_it() {
         let s = sandbox();
@@ -636,7 +716,7 @@ mod end_to_end {
             "the log folder is skipped as protected: {:?}",
             after.skipped
         );
-        let out = real(&e, &catalog, &report, &preview, &s.home, "", false).unwrap();
+        let out = real(&e, &catalog, &report, &preview, &s.home, "s\n", false).unwrap();
         assert!(out.contains("Moved 1 items"), "{out}");
         assert!(!s.home.join("Library/Logs/app").exists());
         assert!(
@@ -714,7 +794,7 @@ mod end_to_end {
         // the medium one now, so the plan changes and needs a new dry run.
         let both = scan(&e, &["sys.logs", "pkg.go-mod"], &catalog);
         let preview = dry_run(&e, &both, &s.home);
-        let err = real(&e, &catalog, &both, &preview, &s.home, "n\n", false).unwrap_err();
+        let err = real(&e, &catalog, &both, &preview, &s.home, "n\ns\n", false).unwrap_err();
         assert!(
             matches!(&err, CliError::Runtime(m) if m.contains("--dry-run")),
             "{err:?}"
@@ -731,7 +811,7 @@ mod end_to_end {
         let catalog = Catalog::en().unwrap();
         let report = scan(&e, &["sys.logs"], &catalog);
         let preview = dry_run(&e, &report, &s.home);
-        let err = real(&e, &catalog, &report, &preview, &s.home, "", true).unwrap_err();
+        let err = real(&e, &catalog, &report, &preview, &s.home, "s\n", true).unwrap_err();
         assert_eq!(err.exit_code(), 130);
         assert!(s.home.join("Library/Logs/app").exists());
     }
@@ -765,7 +845,7 @@ mod end_to_end {
         let catalog = Catalog::en().unwrap();
         let report = scan(&e, &["sys.logs"], &catalog);
         let preview = dry_run(&e, &report, &s.home);
-        real(&e, &catalog, &report, &preview, &s.home, "", false).unwrap();
+        real(&e, &catalog, &report, &preview, &s.home, "s\n", false).unwrap();
         std::fs::rename(s.home.join(".Trash/app"), &origin).unwrap();
         assert_eq!(std::fs::metadata(&origin).unwrap().ino(), before);
     }
