@@ -83,7 +83,10 @@ fn run_id() -> String {
 
 /// The answer that accepts an item: `s` or `y`, in any case.
 fn accepted(answer: &str) -> bool {
-    matches!(answer.trim().chars().next(), Some('s' | 'S' | 'y' | 'Y'))
+    matches!(
+        answer.trim().to_lowercase().as_str(),
+        "s" | "sim" | "y" | "yes" | "si" | "sí"
+    )
 }
 
 /// Asks, one by one, for each item that needs a confirmation. Returns the ids
@@ -102,7 +105,7 @@ fn ask(
         let path = escape_for_terminal(&item.path.display().to_string());
         let question = match item.risk {
             Risk::High => {
-                let consequence = consequence_text(&item.rule, catalog);
+                let consequence = consequence_text(&item.rule, item.bytes, catalog);
                 format!(
                     "{}\n{}",
                     catalog
@@ -141,12 +144,13 @@ fn ask(
 
 /// What the user loses when an item of `rule` goes, from the rule's
 /// consequence key (spec 003 §2.6). Empty when the rule has none.
-fn consequence_text(rule: &RuleId, catalog: &Catalog) -> String {
+fn consequence_text(rule: &RuleId, bytes: u64, catalog: &Catalog) -> String {
     rain_core::rules::builtin()
         .iter()
         .map(|r| r.meta())
         .find(|m| m.id == *rule)
         .and_then(|m| catalog.text(m.consequence_key).map(str::to_owned))
+        .map(|text| text.replace("{size}", &rain_core::size::format_decimal(bytes)))
         .unwrap_or_default()
 }
 
@@ -352,26 +356,39 @@ mod tests {
     }
 
     #[test]
-    fn a_high_risk_rule_has_a_written_consequence_in_every_language() {
+    fn every_high_risk_consequence_is_filled_in_in_every_language() {
         for locale in Locale::ALL {
             let catalog = Catalog::for_locale(*locale).unwrap();
-            let high = rain_core::rules::builtin()
+            let highs: Vec<_> = rain_core::rules::builtin()
                 .iter()
                 .map(|r| r.meta())
-                .find(|m| m.risk == Risk::High)
-                .expect("a high risk rule");
-            let text = consequence_text(&high.id, &catalog);
-            assert!(!text.is_empty(), "{locale:?} {}", high.id);
+                .filter(|m| m.risk == Risk::High)
+                .collect();
+            assert!(!highs.is_empty());
+            for meta in highs {
+                let text = consequence_text(&meta.id, 2_000_000, &catalog);
+                assert!(!text.is_empty(), "{locale:?} {}", meta.id);
+                assert!(
+                    !text.contains('{') && !text.contains('}'),
+                    "{locale:?} {}: {text}",
+                    meta.id
+                );
+            }
         }
     }
 
     #[test]
-    fn only_an_explicit_yes_accepts_an_item() {
-        for yes in ["s", "S", "y", "Y", " s\n", "sim"] {
-            assert!(accepted(yes), "{yes:?}");
+    fn only_a_whole_yes_accepts_an_item() {
+        for yes in [
+            "s", "S", "sim", "Sim", " SIM ", "y", "Y", "yes", "YES", "si", "sí", " s\n",
+        ] {
+            assert!(accepted(yes), "{yes:?} should accept");
         }
-        for no in ["", "n", "N", "x", "\n", "nao"] {
-            assert!(!accepted(no), "{no:?}");
+        for no in [
+            "", "\n", "n", "no", "não", "nao", "sair", "salir", "stop", "skip", "yesn't", "sure",
+            "s s", "ss", "x",
+        ] {
+            assert!(!accepted(no), "{no:?} must not accept");
         }
     }
 
