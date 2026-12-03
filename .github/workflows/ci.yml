@@ -112,7 +112,11 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      # pnpm is pinned by `packageManager` in apps/desktop/package.json.
+      # Node is pinned here; pnpm is pinned by `packageManager` in
+      # apps/desktop/package.json.
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
       - name: Install pnpm and dependencies
         working-directory: apps/desktop
         run: |
@@ -142,12 +146,9 @@ jobs:
       - name: cargo audit (shell lockfile)
         working-directory: apps/desktop/src-tauri
         run: cargo audit
-      # NFR-006 for the shell: no network crate in its macOS normal graph.
+      # NFR-006 for the shell: the self-test proves the check fails on a network
+      # crate, then the check runs on both macOS targets of the shell's graph.
+      - name: Self-test of the shell network check
+        run: ./scripts/test-check-shell-no-network.sh
       - name: No network crates in the shell
-        working-directory: apps/desktop/src-tauri
-        run: |
-          if cargo tree --locked --target aarch64-apple-darwin -e normal 2>/dev/null \
-             | grep -E '^(reqwest|hyper|hyper-util|mio|socket2|h2|rustls|openssl|tokio|curl) '; then
-            echo "network crate found in the shell's macOS graph" >&2
-            exit 1
-          fi
+        run: ./scripts/check-shell-no-network.sh
