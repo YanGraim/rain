@@ -100,3 +100,32 @@ jobs:
       - name: No network crates
         shell: bash
         run: ./scripts/check-no-network.sh
+
+  # The desktop shell (apps/desktop): lint, tests and build on macOS only. Its
+  # Rust side is its own workspace (Tauri needs system libraries), so it is
+  # checked here rather than in the main workspace job.
+  desktop:
+    name: desktop (macos-latest)
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install pnpm and dependencies
+        working-directory: apps/desktop
+        run: |
+          corepack enable
+          pnpm install --frozen-lockfile
+      - name: Lint (type check)
+        working-directory: apps/desktop
+        run: pnpm lint
+      - name: Tests (Vitest)
+        working-directory: apps/desktop
+        run: pnpm test
+      - name: Build the frontend
+        working-directory: apps/desktop
+        run: pnpm build
+      - name: Install toolchain
+        run: rustup toolchain install
+      - name: Clippy on the Tauri shell
+        working-directory: apps/desktop/src-tauri
+        run: cargo clippy --locked --all-targets -- -D warnings

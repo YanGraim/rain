@@ -1,6 +1,9 @@
 [workspace]
 resolver = "2"
 members = ["crates/rain-core", "crates/rain-platform", "crates/rain-cli"]
+# The desktop shell builds on its own: Tauri needs system WebKit libraries that
+# the Linux CI does not have. It has its own Cargo.lock.
+exclude = ["apps/desktop/src-tauri"]
 
 [workspace.package]
 version = "0.1.0"

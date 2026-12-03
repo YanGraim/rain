@@ -1,0 +1,94 @@
+/* Rain design tokens (tema claro e escuro). Source: Projetos/Rain/design/tokens-tema.md.
+   Components use these variables only; no colors are hardcoded in components. */
+
+:root,
+[data-theme="light"] {
+--color-bg: #F3F6FC;            /* fundo da janela */
+--color-surface: #FFFFFF;       /* cartões, modais, painéis */
+--color-surface-soft: #E8F0FF;  /* ícone-fundo, faixas informativas */
+--color-selected: #F1F5FF;      /* linha selecionada */
+--color-line: #E1E9F5;          /* divisórias, bordas de cartão */
+--color-line-strong: #D3DFF2;   /* borda de botão secundário */
+--color-ink: #0B1B33;           /* texto principal */
+--color-muted: #4F6180;         /* texto secundário */
+--color-faint: #8A93A5;         /* rótulos em caixa-alta */
+--color-accent: #1F5FE0;        /* ação principal, faixa azul */
+--color-accent-ink: #1F5FE0;    /* texto e ícone azul sobre superfície */
+--color-on-accent: #FFFFFF;
+--color-sidebar: #0B1B33;
+--color-sidebar-active: #1B3358;
+--color-sidebar-text: #9DB0D6;
+--color-sidebar-icon: #7C93BD;
+--color-protected: #0B1B33;     /* faixas e bolhas protegidas */
+--color-warn-bg: #FFF3DC;
+--color-warn-ink: #8A5200;
+--color-warn-border: #B9892E;
+--color-error-bg: #FDECEA;
+--color-error-ink: #B42318;
+--color-ok: #2FBF71;            /* LED "em dia" */
+--color-disabled-bg: #C9D6EE;
+--color-disabled-ink: #FFFFFF;
+--color-checkbox-border: #9DB0CF;
+--color-overlay: rgba(11, 27, 51, 0.6);
+--color-bubble-1: #BFD0EE; --color-bubble-2: #7BA3F0; --color-bubble-3: #3D7BEA; /* mapa, menor a maior */
+}
+
+[data-theme="dark"] {
+--color-bg: #060A12;
+--color-surface: #0D1526;
+--color-surface-soft: #12305F;
+--color-selected: #10203E;
+--color-line: #1A2438;
+--color-line-strong: #26344F;
+--color-ink: #EEF3FF;
+--color-muted: #9DB0CF;
+--color-faint: #7C93BD;
+--color-accent: #1F5FE0;
+--color-accent-ink: #7BA3F0;
+--color-on-accent: #FFFFFF;
+--color-sidebar: #03060C;
+--color-sidebar-active: #12234A;
+--color-sidebar-text: #9DB0D6;
+--color-sidebar-icon: #7C93BD;
+--color-protected: #12234A;
+--color-warn-bg: #3A2A0E;
+--color-warn-ink: #F5C16C;
+--color-warn-border: #B9892E;
+--color-error-bg: #3A1512;
+--color-error-ink: #FF8A80;
+--color-ok: #2FBF71;
+--color-disabled-bg: #17284A;
+--color-disabled-ink: #5C7096;
+--color-checkbox-border: #4A5C7D;
+--color-overlay: rgba(0, 0, 0, 0.6);
+--color-bubble-1: #16398F; --color-bubble-2: #2F5FC2; --color-bubble-3: #3D7BEA;
+}
+
+:root {
+--font-sans: "Inter", system-ui, sans-serif;
+--font-mono: "JetBrains Mono", ui-monospace, monospace;   /* tamanhos e caminhos; font-variant-numeric: tabular-nums */
+--text-display: 700 92px/0.9 var(--font-sans);   --tracking-display: -0.05em;  /* "12,4" do herói */
+--text-number-lg: 700 44px/1 var(--font-sans);   --tracking-number: -0.04em;
+--text-h1: 700 32px/38px var(--font-sans);       --tracking-h1: -0.03em;
+--text-h2: 700 18px/24px var(--font-sans);       --tracking-h2: -0.02em;
+--text-title: 600 15px/22px var(--font-sans);
+--text-body: 400 14px/21px var(--font-sans);
+--text-caption: 400 12px/16px var(--font-sans);
+--text-label: 600 11px/14px var(--font-sans);    --tracking-label: 0.08em;  /* caixa-alta */
+--text-mono: 600 13px/18px var(--font-mono);
+
+--space-1: 4px; --space-2: 8px; --space-3: 12px; --space-4: 16px; --space-5: 20px;
+--space-6: 24px; --space-8: 32px; --space-10: 40px; --space-12: 48px;
+--sidebar-width: 240px; --content-padding: 24px; --row-height: 60px;
+--radius-sm: 7px;   /* caixa de seleção */
+--radius-md: 12px;  /* botões, linhas */
+--radius-lg: 16px;
+--radius-xl: 20px;  /* cartões */
+--radius-2xl: 28px; /* herói, modais */
+--radius-pill: 999px;
+
+--ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+--ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
+--dur-press: 160ms; --dur-popover: 200ms; --dur-modal: 250ms; --dur-panel: 280ms;
+--press-scale: 0.97; --stagger: 40ms;
+}
