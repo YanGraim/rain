@@ -48,6 +48,8 @@
 ~/Library/Application Support/MobileSync
 ~/Library/Application Support/AddressBook
 ~/Library/Application Support/Calendars
+# The cleaning log (ADR 0006 §5): it is the record of what was moved.
+~/Library/Logs/Rain
 ~/Library/Caches/CloudKit
 ~/Library/Caches/com.apple.bird
 ~/Library/Caches/docker-secrets-engine

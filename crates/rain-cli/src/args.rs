@@ -273,6 +273,20 @@ mod tests {
         }
     }
 
+    /// `--yes` is not implemented (issue #216): the parser refuses it with a
+    /// usage error (exit 2), so nothing is confirmed or moved.
+    #[test]
+    fn clean_refuses_yes_with_a_usage_error() {
+        for argv in [
+            &["--yes"][..],
+            &["--dry-run", "--yes"],
+            &["--yes", "--item", "00000000000000ff"],
+        ] {
+            let err = clean_args(argv).unwrap_err();
+            assert_eq!(err.exit_code(), 2, "{argv:?}");
+        }
+    }
+
     #[test]
     fn clean_parses_the_scan_options_and_item_ids() {
         let args = clean_args(&[
