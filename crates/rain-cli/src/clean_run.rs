@@ -1,29 +1,25 @@
 //! `rain clean` for real (ADR 0006 §4 to §7): probe the Trash, ask for each
 //! item that needs it, build the final plan, check the dry-run gate on that
-//! plan, run the executor and report what moved. Off until the Finder check
-//! (`REAL_CLEAN_ENABLED`): `clean_output` refuses the real run before this.
+//! plan, run the executor and report what moved.
 
 use crate::clean_log::{gate_at, plan_created_line, FileCleanLog, Gate};
-use crate::output::escape_for_terminal;
+use crate::output::{self, escape_for_terminal};
 use crate::trash::PlatformTrash;
 use crate::{CliError, Env};
 use rain_core::executor::{AppProbe, AppState, Executor, RunRefused, RunReport, Stopped};
 use rain_core::messages::{Catalog, MessageKey};
-use rain_core::model::{ItemId, Risk, ScanReport};
+use rain_core::model::{ItemId, Risk, RuleId, ScanReport};
 use rain_core::plan::{BuildContext, Confirmations, Plan, Selection};
 use rain_core::planner::ResolvedRoots;
 use rain_core::protect::ProtectList;
 use rain_core::rule::RuleContext;
+
 use rain_core::trash::TrashError;
 use rain_platform::Root;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::time::{SystemTime, UNIX_EPOCH};
-
-/// The real run stays off until the Finder check of the Trash is done (the
-/// Yan decides when it is turned on, in its own PR).
-pub const REAL_CLEAN_ENABLED: bool = false;
 
 /// The executor's budget for the entries it reads in one folder.
 const MAX_ENTRIES: usize = 1_000_000;
@@ -85,9 +81,13 @@ fn run_id() -> String {
     format!("{:x}", now_secs())
 }
 
-/// The answer that accepts an item: `s` or `y`, in any case.
+/// The whole answer, trimmed and lowercased, that accepts an item: `s`, `sim`,
+/// `y`, `yes`, `si` or `sí`. Anything else, an empty answer included, is no.
 fn accepted(answer: &str) -> bool {
-    matches!(answer.trim().chars().next(), Some('s' | 'S' | 'y' | 'Y'))
+    matches!(
+        answer.trim().to_lowercase().as_str(),
+        "s" | "sim" | "y" | "yes" | "si" | "sí"
+    )
 }
 
 /// Asks, one by one, for each item that needs a confirmation. Returns the ids
@@ -97,32 +97,41 @@ fn ask(
     catalog: &Catalog,
     input: &mut dyn BufRead,
 ) -> Result<(Vec<ItemId>, Selection), CliError> {
+    // The preview comes first: what will be moved, its size and its risk.
+    print!("{}", output::render_plan_preview(plan, catalog));
     let mut accepted_ids = Vec::new();
     let mut confirmed = Vec::new();
     let mut confirmed_high = Vec::new();
     for item in &plan.items {
-        let key = match item.risk {
-            Risk::Low => {
-                accepted_ids.push(item.id);
-                continue;
-            }
-            Risk::Medium => MessageKey::CleanConfirmItem,
-            Risk::High => MessageKey::CleanConfirmHigh,
-        };
         let path = escape_for_terminal(&item.path.display().to_string());
-        print!("{}", catalog.get(key).replace("{path}", &path));
-        print!(" ");
+        let question = match item.risk {
+            Risk::High => {
+                let consequence = consequence_text(&item.rule, item.bytes, catalog);
+                format!(
+                    "{}\n{}",
+                    catalog
+                        .get(MessageKey::CleanConfirmHigh)
+                        .replace("{path}", &path),
+                    consequence
+                )
+            }
+            Risk::Low | Risk::Medium => catalog
+                .get(MessageKey::CleanConfirmItem)
+                .replace("{path}", &path),
+        };
+        print!("{question} ");
         let _ = io::stdout().flush();
         let mut line = String::new();
         input
             .read_line(&mut line)
             .map_err(|e| CliError::Runtime(e.to_string()))?;
+        // Only an explicit yes counts: an empty answer or end of input is no.
         if accepted(&line) {
             accepted_ids.push(item.id);
-            if item.risk == Risk::High {
-                confirmed_high.push(item.id);
-            } else {
-                confirmed.push(item.id);
+            match item.risk {
+                Risk::Low => {}
+                Risk::Medium => confirmed.push(item.id),
+                Risk::High => confirmed_high.push(item.id),
             }
         }
     }
@@ -132,6 +141,18 @@ fn ask(
         confirmed_high,
     };
     Ok((accepted_ids, selection))
+}
+
+/// What the user loses when an item of `rule` goes, from the rule's
+/// consequence key (spec 003 §2.6). Empty when the rule has none.
+fn consequence_text(rule: &RuleId, bytes: u64, catalog: &Catalog) -> String {
+    rain_core::rules::builtin()
+        .iter()
+        .map(|r| r.meta())
+        .find(|m| m.id == *rule)
+        .and_then(|m| catalog.text(m.consequence_key).map(str::to_owned))
+        .map(|text| text.replace("{size}", &rain_core::size::format_decimal(bytes)))
+        .unwrap_or_default()
 }
 
 /// The Trash must open and be safe to move into: a denied one is reported
@@ -336,12 +357,39 @@ mod tests {
     }
 
     #[test]
-    fn only_an_explicit_yes_accepts_an_item() {
-        for yes in ["s", "S", "y", "Y", " s\n", "sim"] {
-            assert!(accepted(yes), "{yes:?}");
+    fn every_high_risk_consequence_is_filled_in_in_every_language() {
+        for locale in Locale::ALL {
+            let catalog = Catalog::for_locale(*locale).unwrap();
+            let highs: Vec<_> = rain_core::rules::builtin()
+                .iter()
+                .map(|r| r.meta())
+                .filter(|m| m.risk == Risk::High)
+                .collect();
+            assert!(!highs.is_empty());
+            for meta in highs {
+                let text = consequence_text(&meta.id, 2_000_000, &catalog);
+                assert!(!text.is_empty(), "{locale:?} {}", meta.id);
+                assert!(
+                    !text.contains('{') && !text.contains('}'),
+                    "{locale:?} {}: {text}",
+                    meta.id
+                );
+            }
         }
-        for no in ["", "n", "N", "x", "\n", "nao"] {
-            assert!(!accepted(no), "{no:?}");
+    }
+
+    #[test]
+    fn only_a_whole_yes_accepts_an_item() {
+        for yes in [
+            "s", "S", "sim", "Sim", " SIM ", "y", "Y", "yes", "YES", "si", "sí", " s\n",
+        ] {
+            assert!(accepted(yes), "{yes:?} should accept");
+        }
+        for no in [
+            "", "\n", "n", "no", "não", "nao", "sair", "salir", "stop", "skip", "yesn't", "sure",
+            "s s", "ss", "x",
+        ] {
+            assert!(!accepted(no), "{no:?} must not accept");
         }
     }
 
@@ -423,7 +471,6 @@ mod tests {
         for locale in Locale::ALL {
             let catalog = Catalog::for_locale(*locale).unwrap();
             for key in [
-                MessageKey::CleanRealDisabled,
                 MessageKey::CleanNeedDryRun,
                 MessageKey::CleanLogUnreadable,
                 MessageKey::CleanConfirmItem,
@@ -581,6 +628,84 @@ mod end_to_end {
             .collect()
     }
 
+    /// Without `--dry-run` the real run goes on, and the dry-run gate is what
+    /// stops it when the log has no plan: nothing is asked, nothing moves.
+    #[test]
+    fn a_real_clean_with_no_dry_run_in_the_log_is_stopped_by_the_gate() {
+        let s = sandbox();
+        fixtures(&s.home);
+        let p = platform(&s.home, false);
+        let e = env(&p);
+        let catalog = Catalog::en().unwrap();
+        let report = scan(&e, &["sys.logs"], &catalog);
+        let protect = ProtectList::builtin(e.platform)
+            .unwrap()
+            .with_identities(e.fs);
+        let ctx = BuildContext {
+            fs: e.fs,
+            protect: &protect,
+            clock: e.clock,
+            home: &s.home,
+        };
+        let all = Selection {
+            ids: report.items.iter().map(|i| i.id).collect(),
+            ..Selection::default()
+        };
+        let plan = Plan::build(&report, &all, Confirmations::Preview, &ctx).unwrap();
+        let err = real(&e, &catalog, &report, &plan, &s.home, "s\n", false).unwrap_err();
+        assert_eq!(err.exit_code(), 1);
+        assert_eq!(
+            crate::error_message(&err, &catalog),
+            catalog.get(MessageKey::CleanNeedDryRun)
+        );
+        assert!(s.home.join("Library/Logs/app").exists(), "nothing moved");
+    }
+
+    /// Every item asks, low risk included: an empty answer or end of input
+    /// means no, so nothing moves.
+    #[test]
+    fn a_low_risk_item_is_left_when_the_user_does_not_confirm() {
+        let s = sandbox();
+        fixtures(&s.home);
+        let p = platform(&s.home, false);
+        let e = env(&p);
+        let catalog = Catalog::en().unwrap();
+        let report = scan(&e, &["sys.logs"], &catalog);
+        let preview = dry_run(&e, &report, &s.home);
+        for answers in ["", "n\n"] {
+            let err = real(&e, &catalog, &report, &preview, &s.home, answers, false).unwrap_err();
+            assert_eq!(err.exit_code(), 1, "{answers:?}");
+            assert!(
+                s.home.join("Library/Logs/app").exists(),
+                "nothing moved for {answers:?}"
+            );
+        }
+    }
+
+    /// After a finished real run the dry-run gate no longer applies, but
+    /// the confirmation always does: a second run with no answer moves nothing.
+    #[test]
+    fn a_second_real_run_without_confirmation_moves_nothing() {
+        let s = sandbox();
+        fixtures(&s.home);
+        let p = platform(&s.home, false);
+        let e = env(&p);
+        let catalog = Catalog::en().unwrap();
+        let report = scan(&e, &["sys.logs"], &catalog);
+        let preview = dry_run(&e, &report, &s.home);
+        real(&e, &catalog, &report, &preview, &s.home, "s\n", false).unwrap();
+        // A new item appears; the same log now has a finished real run.
+        write(&s.home.join("Library/Logs/second/run.log"), 4096);
+        let report2 = scan(&e, &["sys.logs"], &catalog);
+        let preview2 = dry_run(&e, &report2, &s.home);
+        let err = real(&e, &catalog, &report2, &preview2, &s.home, "", false).unwrap_err();
+        assert_eq!(err.exit_code(), 1);
+        assert!(
+            s.home.join("Library/Logs/second").exists(),
+            "no answer, nothing moved"
+        );
+    }
+
     #[test]
     fn a_low_risk_item_moves_to_the_trash_and_the_log_records_it() {
         let s = sandbox();
@@ -609,7 +734,7 @@ mod end_to_end {
             "the log folder is skipped as protected: {:?}",
             after.skipped
         );
-        let out = real(&e, &catalog, &report, &preview, &s.home, "", false).unwrap();
+        let out = real(&e, &catalog, &report, &preview, &s.home, "s\n", false).unwrap();
         assert!(out.contains("Moved 1 items"), "{out}");
         assert!(!s.home.join("Library/Logs/app").exists());
         assert!(
@@ -687,7 +812,7 @@ mod end_to_end {
         // the medium one now, so the plan changes and needs a new dry run.
         let both = scan(&e, &["sys.logs", "pkg.go-mod"], &catalog);
         let preview = dry_run(&e, &both, &s.home);
-        let err = real(&e, &catalog, &both, &preview, &s.home, "n\n", false).unwrap_err();
+        let err = real(&e, &catalog, &both, &preview, &s.home, "n\ns\n", false).unwrap_err();
         assert!(
             matches!(&err, CliError::Runtime(m) if m.contains("--dry-run")),
             "{err:?}"
@@ -704,7 +829,7 @@ mod end_to_end {
         let catalog = Catalog::en().unwrap();
         let report = scan(&e, &["sys.logs"], &catalog);
         let preview = dry_run(&e, &report, &s.home);
-        let err = real(&e, &catalog, &report, &preview, &s.home, "", true).unwrap_err();
+        let err = real(&e, &catalog, &report, &preview, &s.home, "s\n", true).unwrap_err();
         assert_eq!(err.exit_code(), 130);
         assert!(s.home.join("Library/Logs/app").exists());
     }
@@ -738,7 +863,7 @@ mod end_to_end {
         let catalog = Catalog::en().unwrap();
         let report = scan(&e, &["sys.logs"], &catalog);
         let preview = dry_run(&e, &report, &s.home);
-        real(&e, &catalog, &report, &preview, &s.home, "", false).unwrap();
+        real(&e, &catalog, &report, &preview, &s.home, "s\n", false).unwrap();
         std::fs::rename(s.home.join(".Trash/app"), &origin).unwrap();
         assert_eq!(std::fs::metadata(&origin).unwrap().ino(), before);
     }

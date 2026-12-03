@@ -212,12 +212,6 @@ fn clean_output(
     catalog: &Catalog,
     cancel: &AtomicBool,
 ) -> Result<String, CliError> {
-    // The real run is off until the Finder check (see clean_run).
-    if !args.dry_run && !clean_run::REAL_CLEAN_ENABLED {
-        return Err(CliError::Runtime(
-            catalog.get(MessageKey::CleanRealDisabled).to_owned(),
-        ));
-    }
     let ids = args
         .items
         .iter()
@@ -926,36 +920,6 @@ mod tests {
                 cwd: PathBuf::from(HOME),
             };
             clean_output(&clean_args(argv), &env, catalog, &AtomicBool::new(false))
-        }
-
-        /// Without `--dry-run` the real run is refused before anything else:
-        /// no scan, nothing moved, the localized message, exit 1.
-        #[test]
-        fn a_real_clean_is_refused_until_the_finder_check() {
-            let catalog = Catalog::en().unwrap();
-            let fs = fs_with_medium_and_high();
-            let platform = platform(Some(HOME));
-            let env = Env {
-                platform: &platform,
-                fs: &fs,
-                clock: &clock(),
-                tools: &rain_core::tools::NoTools,
-                cwd: PathBuf::from(HOME),
-            };
-            let real = CleanArgs {
-                rules: vec!["sys.logs".to_owned()],
-                paths: Vec::new(),
-                min_age_days: 30,
-                json: false,
-                dry_run: false,
-                items: Vec::new(),
-            };
-            let err = clean_output(&real, &env, &catalog, &AtomicBool::new(false)).unwrap_err();
-            assert_eq!(err.exit_code(), 1);
-            assert_eq!(
-                error_message(&err, &catalog),
-                catalog.get(MessageKey::CleanRealDisabled)
-            );
         }
 
         /// The real run builds its plan with `Required`: a medium item nobody

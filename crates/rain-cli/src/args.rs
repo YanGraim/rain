@@ -37,8 +37,8 @@ pub struct ScanArgs {
     pub json: bool,
 }
 
-/// `rain clean`. Without `--dry-run` the real run is refused until the
-/// Finder check (see `clean_run::REAL_CLEAN_ENABLED`).
+/// `rain clean`. Without `--dry-run` it runs for real: it asks item by item
+/// and needs a dry run of the same plan in the log first.
 #[derive(Debug, Clone, PartialEq, Eq, Args)]
 pub struct CleanArgs {
     #[arg(long = "rule", value_name = "ID")]
