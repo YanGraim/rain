@@ -217,7 +217,7 @@
   "error.invalid-item": "'{item}' is not an item id (16 hexadecimal digits, as shown by the JSON report)",
   "clean.error.unknown-item": "Item {path} is not in the scan: run it again",
   "clean.error.tool-item": "Item {path} comes from a tool (Docker, Ollama, simulators): tool items cannot be cleaned yet",
-  "clean.error.excluded": "Item {path} holds an item of another rule, so it is not cleaned whole: choose the inner item",
+  "clean.error.excluded": "Item {path} holds an item of another rule, so it is not cleaned whole. The items inside it are offered separately: choose them.",
   "clean.error.protected": "Item {path} is, or holds, protected data and is never cleaned",
   "clean.error.trash": "Item {path} is, holds or sits inside the Trash and is never cleaned",
   "clean.error.non-utf8": "Item {path} has a name Rain cannot write down safely (not valid UTF-8)",

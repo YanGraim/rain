@@ -217,7 +217,7 @@
   "error.invalid-item": "'{item}' no es un id de elemento (16 dígitos hexadecimales, como en el informe JSON)",
   "clean.error.unknown-item": "El elemento {path} no está en el análisis: vuelve a ejecutarlo",
   "clean.error.tool-item": "El elemento {path} viene de una herramienta (Docker, Ollama, simuladores): aún no se pueden limpiar",
-  "clean.error.excluded": "El elemento {path} contiene un elemento de otra regla, así que no se limpia entero: elige el elemento interior",
+  "clean.error.excluded": "El elemento {path} contiene un elemento de otra regla, así que no se limpia entero. Los elementos de dentro se ofrecen aparte: elígelos.",
   "clean.error.protected": "El elemento {path} es, o contiene, datos protegidos y nunca se limpia",
   "clean.error.trash": "El elemento {path} es la Papelera, la contiene o está dentro de ella y nunca se limpia",
   "clean.error.non-utf8": "El elemento {path} tiene un nombre que Rain no puede anotar con seguridad (no es UTF-8 válido)",

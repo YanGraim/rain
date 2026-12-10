@@ -992,3 +992,26 @@ mod end_to_end {
         assert!(s.home.join("Library/Logs/app").exists());
     }
 }
+
+#[cfg(test)]
+mod excluded_message {
+    use rain_core::messages::{Catalog, Locale, MessageKey};
+
+    // Primeiro uso (Trovão): the message for an outer item that holds an
+    // item of another rule says the inner items are offered separately.
+    #[test]
+    fn the_outer_item_message_says_the_inner_items_are_offered_separately() {
+        let en = Catalog::for_locale(Locale::En).unwrap();
+        assert!(en
+            .get(MessageKey::CleanErrorExcluded)
+            .contains("offered separately"));
+        let pt = Catalog::for_locale(Locale::PtBr).unwrap();
+        assert!(pt
+            .get(MessageKey::CleanErrorExcluded)
+            .contains("oferecidos à parte"));
+        let es = Catalog::for_locale(Locale::Es).unwrap();
+        assert!(es
+            .get(MessageKey::CleanErrorExcluded)
+            .contains("se ofrecen aparte"));
+    }
+}

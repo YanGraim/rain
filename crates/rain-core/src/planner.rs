@@ -1488,6 +1488,64 @@ mod tests {
 
     // #79: an item of another rule below an item is measured apart; the outer
     // rule is told that the inner item was left to the other rule.
+    // Primeiro uso (Trovão): the outer item of `caches` holds `Homebrew/pkg1`,
+    // which another rule owns. Through `build_partial` with every id, the
+    // inner items are planned and the outer one is left out whole.
+    #[test]
+    fn outer_item_holding_an_inner_item_of_another_rule_is_left_out_and_the_inner_is_planned() {
+        let mut fs = base();
+        fs.insert(c("Homebrew"), meta(true, 20, 2, 2))
+            .insert(c("Homebrew/pkg1"), file(21, 8))
+            .insert(c("Homebrew/pkg2"), dir(22))
+            .insert(c("Homebrew/pkg2/f"), file(23, 16))
+            .insert(c("other"), file(24, 4));
+        let brew = rule("macos.homebrew.cache", under(Root::Caches, "Homebrew"));
+        let caches = rule("macos.user.caches", under(Root::Caches, ""));
+        let report = run(&fs, &[&brew, &caches]);
+        let protect = ProtectList::builtin(&HomeAt).unwrap().with_identities(&fs);
+        let clock = crate::clock::FixedClock(SystemTime::UNIX_EPOCH);
+        let ctx = crate::plan::BuildContext {
+            fs: &fs,
+            protect: &protect,
+            clock: &clock,
+            home: Path::new("/Users/Tester"),
+        };
+        let selection = crate::plan::Selection {
+            ids: report.items.iter().map(|i| i.id).collect(),
+            ..crate::plan::Selection::default()
+        };
+        let (plan, skipped) = crate::plan::Plan::build_partial(
+            &report,
+            &selection,
+            crate::plan::Confirmations::Preview,
+            &ctx,
+        )
+        .unwrap();
+
+        let planned: Vec<PathBuf> = plan.items.iter().map(|i| i.path.clone()).collect();
+        assert!(planned.contains(&c("Homebrew/pkg1")), "{planned:?}");
+        assert!(planned.contains(&c("Homebrew/pkg2")), "{planned:?}");
+        assert!(planned.contains(&c("other")), "{planned:?}");
+        assert!(!planned.contains(&c("Homebrew")), "{planned:?}");
+
+        let outer = report
+            .items
+            .iter()
+            .find(|i| i.path == c("Homebrew") && i.rule.as_str() == "macos.user.caches")
+            .expect("the outer item is in the report")
+            .id;
+        assert_eq!(skipped.len(), 1, "{skipped:?}");
+        assert_eq!(skipped[0].id, outer);
+        assert!(
+            matches!(
+                skipped[0].reason,
+                crate::plan::PlanError::HasExcludedSubtree(_)
+            ),
+            "{:?}",
+            skipped[0].reason
+        );
+    }
+
     #[test]
     fn excluded_inside_item_of_a_more_specific_rule() {
         let mut fs = base();

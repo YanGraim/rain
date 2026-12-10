@@ -217,7 +217,7 @@
   "error.invalid-item": "'{item}' não é um id de item (16 dígitos hexadecimais, como no relatório JSON)",
   "clean.error.unknown-item": "O item {path} não está na análise: rode-a de novo",
   "clean.error.tool-item": "O item {path} vem de uma ferramenta (Docker, Ollama, simuladores): ainda não dá para limpá-los",
-  "clean.error.excluded": "O item {path} contém um item de outra regra, então não é limpo inteiro: escolha o item de dentro",
+  "clean.error.excluded": "O item {path} contém um item de outra regra, então não é limpo inteiro. Os itens de dentro são oferecidos à parte: escolha-os.",
   "clean.error.protected": "O item {path} é, ou contém, dados protegidos e nunca é limpo",
   "clean.error.trash": "O item {path} é a Lixeira, a contém ou está dentro dela e nunca é limpo",
   "clean.error.non-utf8": "O item {path} tem um nome que o Rain não consegue registrar com segurança (não é UTF-8 válido)",
