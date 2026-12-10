@@ -269,9 +269,10 @@ pub fn real_run(
             .partition(|i| shown.contains(&format!("{:016x}", i.id.0)))
     };
     let appeared_text = appeared_lines(&appeared, catalog);
+    let left_out_before = crate::skipped_lines(skipped, report, catalog);
     if offered.is_empty() {
         return Err(CliError::Runtime(format!(
-            "{appeared_text}{}",
+            "{appeared_text}{left_out_before}{}",
             catalog.get(MessageKey::CleanNothingLeft)
         )));
     }
@@ -282,9 +283,10 @@ pub fn real_run(
     };
     let (accepted_ids, selection) = ask(&offered, catalog, input)?;
     if accepted_ids.is_empty() {
-        return Err(CliError::Runtime(
-            catalog.get(MessageKey::CleanNoneConfirmed).to_owned(),
-        ));
+        return Err(CliError::Runtime(format!(
+            "{left_out_before}{}",
+            catalog.get(MessageKey::CleanNoneConfirmed)
+        )));
     }
 
     // 3. The final plan: an item that can no longer be planned is left out.
@@ -718,6 +720,137 @@ mod end_to_end {
 
     /// Without `--dry-run` the real run goes on, and the dry-run gate is what
     /// stops it when the log has no plan: nothing is asked, nothing moves.
+    // Every item of a fresh scan, planned without recording a dry run: this is
+    // the plan a real run gets when the user did not see one of its items.
+    fn plan_every_item(env: &Env, catalog: &Catalog, home: &Path) -> (ScanReport, Plan) {
+        let report = scan(env, &["sys.logs"], catalog);
+        let protect = ProtectList::builtin(env.platform)
+            .unwrap()
+            .with_identities(env.fs);
+        let ctx = BuildContext {
+            fs: env.fs,
+            protect: &protect,
+            clock: env.clock,
+            home,
+        };
+        let all = Selection {
+            ids: report.items.iter().map(|i| i.id).collect(),
+            ..Selection::default()
+        };
+        let plan = Plan::build(&report, &all, Confirmations::Preview, &ctx).unwrap();
+        (report, plan)
+    }
+
+    // Primeiro uso (ADR 0006, emenda 3): A is shown by the dry run, B appears
+    // after it. A real run that accepts what it offers moves A and leaves B.
+    #[test]
+    fn an_item_that_appears_after_the_dry_run_is_not_moved() {
+        let s = sandbox();
+        fixtures(&s.home);
+        let p = platform(&s.home, false);
+        let e = env(&p);
+        let catalog = Catalog::en().unwrap();
+        let report = scan(&e, &["sys.logs"], &catalog);
+        let _ = dry_run(&e, &report, &s.home);
+        std::fs::create_dir_all(s.home.join("Library/Logs/novo")).unwrap();
+        std::fs::write(s.home.join("Library/Logs/novo/n.log"), b"n").unwrap();
+        let (report2, plan) = plan_every_item(&e, &catalog, &s.home);
+        real(&e, &catalog, &report2, &plan, &s.home, "s\ns\n", false).unwrap();
+        assert!(
+            !s.home.join("Library/Logs/app").exists(),
+            "shown item moved"
+        );
+        assert!(
+            s.home.join("Library/Logs/novo/n.log").exists(),
+            "appeared item stays"
+        );
+    }
+
+    // The same, with a real run already finished in the log: the dry-run
+    // gate no longer applies, but the item that was not shown still stays.
+    #[test]
+    fn an_item_that_appears_after_the_dry_run_is_not_moved_after_a_real_run() {
+        let s = sandbox();
+        fixtures(&s.home);
+        let p = platform(&s.home, false);
+        let e = env(&p);
+        let catalog = Catalog::en().unwrap();
+        let report = scan(&e, &["sys.logs"], &catalog);
+        let _ = dry_run(&e, &report, &s.home);
+        {
+            use std::io::Write;
+            let log = s.home.join("Library/Logs/Rain/clean.jsonl");
+            let mut f = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
+            writeln!(f, "{{\"event\":\"run_finished\",\"dry_run\":false}}").unwrap();
+        }
+        std::fs::create_dir_all(s.home.join("Library/Logs/novo")).unwrap();
+        std::fs::write(s.home.join("Library/Logs/novo/n.log"), b"n").unwrap();
+        let (report2, plan) = plan_every_item(&e, &catalog, &s.home);
+        real(&e, &catalog, &report2, &plan, &s.home, "s\ns\n", false).unwrap();
+        assert!(
+            !s.home.join("Library/Logs/app").exists(),
+            "shown item moved"
+        );
+        assert!(
+            s.home.join("Library/Logs/novo/n.log").exists(),
+            "appeared item stays"
+        );
+    }
+
+    // The reasons of the items left out are printed, not only named in the
+    // summary, when nothing is offered or nothing is confirmed.
+    #[test]
+    fn the_reasons_are_in_the_error_when_nothing_is_offered_or_confirmed() {
+        let s = sandbox();
+        fixtures(&s.home);
+        let p = platform(&s.home, false);
+        let e = env(&p);
+        let catalog = Catalog::en().unwrap();
+        let (report, plan) = plan_every_item(&e, &catalog, &s.home);
+        let item = report.items[0].clone();
+        let skipped = vec![Skipped {
+            id: item.id,
+            reason: rain_core::plan::PlanError::HasExcludedSubtree(item.id.0),
+        }];
+        let protect = ProtectList::builtin(e.platform)
+            .unwrap()
+            .with_identities(e.fs);
+        let run = |preview: &Plan, answers: &str| {
+            real_run(
+                &e,
+                &catalog,
+                &AtomicBool::new(false),
+                &report,
+                &protect,
+                &s.home,
+                preview,
+                &skipped,
+                0,
+                Vec::new(),
+                &mut Cursor::new(answers.as_bytes().to_vec()),
+            )
+        };
+        let path = item.path.display().to_string();
+
+        let nothing = Plan {
+            items: Vec::new(),
+            ..plan.clone()
+        };
+        let msg = crate::error_message(&run(&nothing, "s\n").unwrap_err(), &catalog);
+        assert!(msg.contains(&path), "{msg}");
+        assert!(
+            msg.contains(catalog.get(MessageKey::CleanNothingLeft)),
+            "{msg}"
+        );
+
+        let msg = crate::error_message(&run(&plan, "n\n").unwrap_err(), &catalog);
+        assert!(msg.contains(&path), "{msg}");
+        assert!(
+            msg.contains(catalog.get(MessageKey::CleanNoneConfirmed)),
+            "{msg}"
+        );
+    }
+
     #[test]
     fn a_real_clean_with_no_dry_run_in_the_log_is_stopped_by_the_gate() {
         let s = sandbox();
@@ -997,7 +1130,7 @@ mod end_to_end {
 mod excluded_message {
     use rain_core::messages::{Catalog, Locale, MessageKey};
 
-    // Primeiro uso (Trovão): the message for an outer item that holds an
+    // Primeiro uso: the message for an outer item that holds an
     // item of another rule says the inner items are offered separately.
     #[test]
     fn the_outer_item_message_says_the_inner_items_are_offered_separately() {

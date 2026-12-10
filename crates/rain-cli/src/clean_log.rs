@@ -20,7 +20,7 @@ pub enum Gate {
 
 /// The gate for the items `wanted` (hex ids), from the text of the log.
 ///
-/// Primeiro uso (spec `primeiro-uso.md`, ponto 3): a real run may move only
+/// Primeiro uso, ponto 3: a real run may move only
 /// items that a dry run recorded, so the final plan may be any subset of
 /// what the dry run showed. Lines from before the ids were recorded count for
 /// nothing: their items must be shown again by a new dry run.

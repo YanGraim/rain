@@ -1488,7 +1488,7 @@ mod tests {
 
     // #79: an item of another rule below an item is measured apart; the outer
     // rule is told that the inner item was left to the other rule.
-    // Primeiro uso (Trovão): the outer item of `caches` holds `Homebrew/pkg1`,
+    // Primeiro uso: the outer item of `caches` holds `Homebrew/pkg1`,
     // which another rule owns. Through `build_partial` with every id, the
     // inner items are planned and the outer one is left out whole.
     #[test]

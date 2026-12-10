@@ -991,7 +991,7 @@ mod tests {
         assert!(build_with(&fx, &r, &select(&[b]), Confirmations::Required).is_ok());
     }
 
-    // Primeiro uso (docs/specs/003-limpeza-segura/primeiro-uso.md, ponto 1):
+    // Primeiro uso, ponto 1:
     // one item that cannot be planned is left out with its reason; the rest
     // of the plan still goes on.
     #[test]

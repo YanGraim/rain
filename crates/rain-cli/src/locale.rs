@@ -1,4 +1,4 @@
-//! Which language the CLI speaks (primeiro uso, spec ponto 4).
+//! Which language the CLI speaks (primeiro uso, ponto 4).
 //!
 //! Order: `RAIN_LANG`, then the macOS language (`AppleLocale`, read with a
 //! fixed, read-only command), then `LC_ALL`, then `LANG`, then English. The
