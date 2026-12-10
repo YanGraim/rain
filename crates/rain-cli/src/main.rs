@@ -3,6 +3,7 @@
 mod args;
 mod clean_log;
 mod clean_run;
+mod locale;
 mod output;
 mod tools;
 mod trash;
@@ -13,7 +14,7 @@ use rain_core::clock::Clock;
 use rain_core::fs::{Fs, StdFs};
 use rain_core::messages::{Catalog, MessageKey};
 use rain_core::model::{ItemId, RuleId, ScanReport};
-use rain_core::plan::{BuildContext, Confirmations, Plan, PlanError, Selection};
+use rain_core::plan::{BuildContext, Confirmations, Plan, PlanError, Selection, Skipped};
 use rain_core::planner::{self, ResolvedRoots, ScanContext, ScanError};
 use rain_core::protect::{ProtectError, ProtectList};
 use rain_core::rule::{Rule, RuleContext};
@@ -256,15 +257,22 @@ fn clean_output(
         ids,
         ..Selection::default()
     };
-    let plan = Plan::build(&report, &selection, Confirmations::Preview, &ctx)
-        .map_err(|e| CliError::Runtime(plan_error_message(&e, catalog)))?;
+    // Primeiro uso: an item that cannot be planned is left out with its
+    // reason; the others are still shown and can still be cleaned.
+    let (plan, skipped) = Plan::build_partial(&report, &selection, Confirmations::Preview, &ctx)
+        .map_err(|e| CliError::Runtime(plan_error_message(&e, &report, catalog)))?;
     if args.dry_run {
-        // The plan is recorded so a real run of it is allowed (ADR 0006 §6).
+        // The items shown are recorded so a real run may move them (ADR 0006 §6).
         clean_run::record_dry_run(env, &plan);
-        return if args.json {
-            Ok(format!("{}\n", plan.to_json()))
+        if args.json {
+            return Ok(format!("{}\n", plan.to_json()));
+        }
+        let text = clean_run::dry_run_text(&plan, &skipped, &report, catalog);
+        // Nothing could be planned: the reasons are the error, as before.
+        return if plan.items.is_empty() {
+            Err(CliError::Runtime(text))
         } else {
-            Ok(output::render_plan_preview(&plan, catalog))
+            Ok(text)
         };
     }
     let user_paths = args::resolve_paths(env.fs, &env.cwd, &args.paths).unwrap_or_default();
@@ -276,6 +284,7 @@ fn clean_output(
         &protect,
         &home,
         &plan,
+        &skipped,
         args.min_age_days,
         user_paths,
         &mut std::io::stdin().lock(),
@@ -296,26 +305,46 @@ fn parse_item_id(raw: &str, catalog: &Catalog) -> Result<ItemId, CliError> {
     ))
 }
 
-/// One localized message for each reason a plan was refused.
-fn plan_error_message(e: &PlanError, catalog: &Catalog) -> String {
-    let with_id =
-        |key: MessageKey, id: u64| catalog.get(key).replace("{id}", &format!("{id:016x}"));
+/// The item's path as the screen shows it. When the scan no longer has the
+/// item, its id is all there is to name it by.
+fn item_label(report: &ScanReport, id: u64) -> String {
+    report
+        .items
+        .iter()
+        .find(|i| i.id.0 == id)
+        .map(|i| escape_for_terminal(&i.path.display().to_string()))
+        .unwrap_or_else(|| format!("{id:016x}"))
+}
+
+/// One localized message for each reason a plan leaves an item out. Each
+/// names the item by its path (primeiro uso: never only an id).
+fn plan_error_message(e: &PlanError, report: &ScanReport, catalog: &Catalog) -> String {
+    let with_path =
+        |key: MessageKey, id: u64| catalog.get(key).replace("{path}", &item_label(report, id));
     match e {
-        PlanError::UnknownItem(id) => with_id(MessageKey::CleanErrorUnknownItem, *id),
-        PlanError::ToolItem(id) => with_id(MessageKey::CleanErrorToolItem, *id),
-        PlanError::HasExcludedSubtree(id) => with_id(MessageKey::CleanErrorExcluded, *id),
-        PlanError::Protected(id) => with_id(MessageKey::CleanErrorProtected, *id),
-        PlanError::TrashInvolved(id) => with_id(MessageKey::CleanErrorTrash, *id),
-        PlanError::NonUtf8Path(id) => with_id(MessageKey::CleanErrorNonUtf8, *id),
-        PlanError::Gone(id) => with_id(MessageKey::CleanErrorGone, *id),
-        PlanError::Symlink(id) => with_id(MessageKey::CleanErrorSymlink, *id),
-        PlanError::OutsideHome(id) => with_id(MessageKey::CleanErrorOutsideHome, *id),
-        PlanError::Unreadable(id) => with_id(MessageKey::CleanErrorUnreadable, *id),
+        PlanError::UnknownItem(id) => with_path(MessageKey::CleanErrorUnknownItem, *id),
+        PlanError::ToolItem(id) => with_path(MessageKey::CleanErrorToolItem, *id),
+        PlanError::HasExcludedSubtree(id) => with_path(MessageKey::CleanErrorExcluded, *id),
+        PlanError::Protected(id) => with_path(MessageKey::CleanErrorProtected, *id),
+        PlanError::TrashInvolved(id) => with_path(MessageKey::CleanErrorTrash, *id),
+        PlanError::NonUtf8Path(id) => with_path(MessageKey::CleanErrorNonUtf8, *id),
+        PlanError::Gone(id) => with_path(MessageKey::CleanErrorGone, *id),
+        PlanError::Symlink(id) => with_path(MessageKey::CleanErrorSymlink, *id),
+        PlanError::OutsideHome(id) => with_path(MessageKey::CleanErrorOutsideHome, *id),
+        PlanError::Unreadable(id) => with_path(MessageKey::CleanErrorUnreadable, *id),
         PlanError::ClockBeforeEpoch => catalog.get(MessageKey::CleanErrorClock).to_owned(),
         other => catalog
             .get(MessageKey::CleanErrorOther)
             .replace("{reason}", &escape_for_terminal(&other.to_string())),
     }
+}
+
+/// One line per item left out of a plan, each with its reason.
+fn skipped_lines(skipped: &[Skipped], report: &ScanReport, catalog: &Catalog) -> String {
+    skipped
+        .iter()
+        .map(|s| format!("{}\n", plan_error_message(&s.reason, report, catalog)))
+        .collect()
 }
 
 /// FR-008: no `--rule` means every built-in rule.
@@ -375,7 +404,7 @@ fn real_platform(catalog: &Catalog) -> Result<Box<dyn Platform>, CliError> {
 fn main() -> anyhow::Result<ExitCode> {
     // FR-011: installed before any work so an early Ctrl+C still yields 130.
     let cancel = install_cancel_handler()?;
-    let catalog = Catalog::en()?;
+    let catalog = Catalog::for_locale(locale::detect())?;
     let cli = match args::parse(&catalog, std::env::args_os()) {
         Ok(cli) => cli,
         Err(e) => {

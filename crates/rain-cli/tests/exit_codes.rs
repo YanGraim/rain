@@ -8,7 +8,10 @@ use std::process::Command;
 #[allow(clippy::disallowed_methods)]
 fn rain_scan(home: &std::path::Path, sudo: bool) -> std::process::Output {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_rain"));
-    cmd.arg("scan").env("HOME", home).env_remove("SUDO_UID");
+    cmd.arg("scan")
+        .env("HOME", home)
+        .env("RAIN_LANG", "en")
+        .env_remove("SUDO_UID");
     if sudo {
         cmd.env("SUDO_UID", "501");
     }

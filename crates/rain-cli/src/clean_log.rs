@@ -5,6 +5,7 @@
 use rain_core::executor::{CleanLog, LogError, LogEvent, SkipReason, TrashFailure};
 use rain_platform::clean_log::{CleanLogFile, LogError as FileError};
 use serde_json::{json, Value};
+use std::collections::BTreeSet;
 use std::path::Path;
 
 /// Whether a real run may start.
@@ -17,10 +18,15 @@ pub enum Gate {
     Unreadable,
 }
 
-/// The gate for `plan_hash` (hex), from the text of the log.
-pub fn gate_from_text(text: &str, plan_hash: &str) -> Gate {
+/// The gate for the items `wanted` (hex ids), from the text of the log.
+///
+/// Primeiro uso (spec `primeiro-uso.md`, ponto 3): a real run may move only
+/// items that a dry run recorded, so the final plan may be any subset of
+/// what the dry run showed. Lines from before the ids were recorded count for
+/// nothing: their items must be shown again by a new dry run.
+pub fn gate_from_text(text: &str, wanted: &[&str]) -> Gate {
     let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
-    let mut dry_run_seen = false;
+    let mut registered: BTreeSet<String> = BTreeSet::new();
     let mut real_run_done = false;
     for (i, line) in lines.iter().enumerate() {
         let value: Value = match serde_json::from_str(line) {
@@ -30,11 +36,10 @@ pub fn gate_from_text(text: &str, plan_hash: &str) -> Gate {
             Err(_) => return Gate::Unreadable,
         };
         match value.get("event").and_then(Value::as_str) {
-            Some("plan_created")
-                if value.get("dry_run") == Some(&Value::Bool(true))
-                    && value.get("plan_hash").and_then(Value::as_str) == Some(plan_hash) =>
-            {
-                dry_run_seen = true;
+            Some("plan_created") if value.get("dry_run") == Some(&Value::Bool(true)) => {
+                if let Some(ids) = value.get("ids").and_then(Value::as_array) {
+                    registered.extend(ids.iter().filter_map(Value::as_str).map(str::to_owned));
+                }
             }
             Some("run_finished") if value.get("dry_run") == Some(&Value::Bool(false)) => {
                 real_run_done = true;
@@ -43,7 +48,8 @@ pub fn gate_from_text(text: &str, plan_hash: &str) -> Gate {
         }
     }
     // Once a real run has finished, the dry-run gate no longer applies.
-    if real_run_done || dry_run_seen {
+    let all_registered = !wanted.is_empty() && wanted.iter().all(|id| registered.contains(*id));
+    if real_run_done || all_registered {
         Gate::Allowed
     } else {
         Gate::NeedsDryRun
@@ -52,21 +58,41 @@ pub fn gate_from_text(text: &str, plan_hash: &str) -> Gate {
 
 /// The gate read from the log file at `path`. A missing log means no run
 /// before: a dry run is needed.
-pub fn gate_at(path: &Path, plan_hash: &str) -> Gate {
+pub fn gate_at(path: &Path, wanted: &[&str]) -> Gate {
     if std::fs::symlink_metadata(path).is_err() {
         return Gate::NeedsDryRun;
     }
     match std::fs::read_to_string(path) {
-        Ok(text) => gate_from_text(&text, plan_hash),
+        Ok(text) => gate_from_text(&text, wanted),
         Err(_) => Gate::Unreadable,
     }
 }
 
-/// One line for the dry run's plan (`plan_created`).
-pub fn plan_created_line(run: &str, ts: u64, plan_hash: u64, items: usize) -> String {
+/// Every id a dry run in the log showed. A missing or unreadable log shows
+/// none: the gate decides what that means.
+pub fn shown_ids_at(path: &Path) -> BTreeSet<String> {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return BTreeSet::new();
+    };
+    text.lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|v| {
+            v.get("event").and_then(Value::as_str) == Some("plan_created")
+                && v.get("dry_run") == Some(&Value::Bool(true))
+        })
+        .filter_map(|v| v.get("ids").and_then(Value::as_array).cloned())
+        .flatten()
+        .filter_map(|id| id.as_str().map(str::to_owned))
+        .collect()
+}
+
+/// One line for the dry run's plan (`plan_created`): the items it showed,
+/// by id, so a later real run can check that what it moves was shown.
+pub fn plan_created_line(run: &str, ts: u64, plan_hash: u64, ids: &[String]) -> String {
     json!({
         "v": 1, "ts": ts, "run": run, "event": "plan_created",
-        "dry_run": true, "plan_hash": format!("{plan_hash:016x}"), "items": items,
+        "dry_run": true, "plan_hash": format!("{plan_hash:016x}"),
+        "items": ids.len(), "ids": ids,
     })
     .to_string()
 }
@@ -223,69 +249,115 @@ mod tests {
     use std::path::PathBuf;
 
     const HASH: &str = "00000000000000ab";
+    const WANTED: &[&str] = &["00000000000000ab"];
 
-    fn created(hash: &str, dry: bool) -> String {
+    /// A dry run that showed `ids` (a dry run line, or a plan line of a real run).
+    fn created(ids: &[&str], dry: bool) -> String {
+        let ids = serde_json::to_string(ids).unwrap();
         format!(
-            r#"{{"v":1,"ts":1,"run":"r","event":"plan_created","dry_run":{dry},"plan_hash":"{hash}"}}"#
+            r#"{{"v":1,"ts":1,"run":"r","event":"plan_created","dry_run":{dry},"plan_hash":"{HASH}","ids":{ids}}}"#
         )
     }
 
     #[test]
     fn no_log_means_a_dry_run_is_needed() {
-        assert_eq!(gate_from_text("", HASH), Gate::NeedsDryRun);
+        assert_eq!(gate_from_text("", WANTED), Gate::NeedsDryRun);
     }
 
     #[test]
     fn a_dry_run_of_the_same_plan_allows_the_real_run() {
-        let text = format!("{}\n", created(HASH, true));
-        assert_eq!(gate_from_text(&text, HASH), Gate::Allowed);
+        let text = format!("{}\n", created(&[HASH], true));
+        assert_eq!(gate_from_text(&text, WANTED), Gate::Allowed);
     }
 
     #[test]
     fn a_dry_run_of_another_plan_does_not_allow_it() {
-        let text = format!("{}\n", created("0000000000000001", true));
-        assert_eq!(gate_from_text(&text, HASH), Gate::NeedsDryRun);
+        let text = format!("{}\n", created(&["0000000000000001"], true));
+        assert_eq!(gate_from_text(&text, WANTED), Gate::NeedsDryRun);
+    }
+
+    // Primeiro uso, ponto 3: the real run may pick any subset of what the dry
+    // run showed, and only that.
+    #[test]
+    fn a_subset_of_what_the_dry_run_showed_is_allowed() {
+        let text = format!("{}\n", created(&["aa", "bb", "cc"], true));
+        assert_eq!(gate_from_text(&text, &["aa", "cc"]), Gate::Allowed);
+        assert_eq!(gate_from_text(&text, &["aa", "dd"]), Gate::NeedsDryRun);
+    }
+
+    #[test]
+    fn the_items_of_several_dry_runs_add_up() {
+        let text = format!("{}\n{}\n", created(&["aa"], true), created(&["bb"], true));
+        assert_eq!(gate_from_text(&text, &["aa", "bb"]), Gate::Allowed);
+    }
+
+    #[test]
+    fn a_dry_run_line_without_ids_from_before_is_not_enough() {
+        let old = r#"{"v":1,"ts":1,"run":"r","event":"plan_created","dry_run":true,"plan_hash":"00000000000000ab"}"#;
+        assert_eq!(gate_from_text(old, WANTED), Gate::NeedsDryRun);
+    }
+
+    #[test]
+    fn shown_ids_are_the_ids_of_every_dry_run_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("clean.jsonl");
+        let text = format!(
+            "{}\n{}\n{}\n",
+            created(&["aa"], true),
+            created(&["bb"], false),
+            created(&["cc"], true)
+        );
+        std::fs::write(&path, text).unwrap();
+        let shown = shown_ids_at(&path);
+        assert_eq!(shown.into_iter().collect::<Vec<_>>(), ["aa", "cc"]);
+        assert!(shown_ids_at(&dir.path().join("none")).is_empty());
+    }
+
+    #[test]
+    fn an_empty_selection_needs_a_dry_run() {
+        let text = format!("{}\n", created(&[HASH], true));
+        assert_eq!(gate_from_text(&text, &[]), Gate::NeedsDryRun);
     }
 
     #[test]
     fn a_real_plan_line_is_not_a_dry_run() {
-        let text = format!("{}\n", created(HASH, false));
-        assert_eq!(gate_from_text(&text, HASH), Gate::NeedsDryRun);
+        let text = format!("{}\n", created(&[HASH], false));
+        assert_eq!(gate_from_text(&text, WANTED), Gate::NeedsDryRun);
     }
 
     #[test]
     fn a_finished_real_run_lifts_the_gate() {
         let text = format!(
             "{}\n{}\n",
-            created(HASH, false),
+            created(&[HASH], false),
             r#"{"v":1,"ts":2,"run":"r","event":"run_finished","dry_run":false,"moved":1}"#
         );
-        assert_eq!(gate_from_text(&text, "ffff"), Gate::Allowed);
+        assert_eq!(gate_from_text(&text, &["ffff"]), Gate::Allowed);
     }
 
     #[test]
     fn a_bad_line_in_the_middle_fails_closed() {
         let text = format!(
             "{}\nnot json\n{}\n",
-            created(HASH, true),
-            created(HASH, true)
+            created(&[HASH], true),
+            created(&[HASH], true)
         );
-        assert_eq!(gate_from_text(&text, HASH), Gate::Unreadable);
+        assert_eq!(gate_from_text(&text, WANTED), Gate::Unreadable);
     }
 
     #[test]
     fn a_last_line_cut_by_a_crash_is_ignored() {
-        let text = format!("{}\n{{\"v\":1,\"ev", created(HASH, true));
-        assert_eq!(gate_from_text(&text, HASH), Gate::Allowed);
+        let text = format!("{}\n{{\"v\":1,\"ev", created(&[HASH], true));
+        assert_eq!(gate_from_text(&text, WANTED), Gate::Allowed);
     }
 
     #[test]
     fn a_missing_file_needs_a_dry_run_and_an_unreadable_one_fails_closed() {
         let dir = tempfile::tempdir().unwrap();
-        assert_eq!(gate_at(&dir.path().join("none"), HASH), Gate::NeedsDryRun);
+        assert_eq!(gate_at(&dir.path().join("none"), WANTED), Gate::NeedsDryRun);
         let bad = dir.path().join("bad");
         std::fs::write(&bad, [0xff, 0xfe, 0x00]).unwrap();
-        assert_eq!(gate_at(&bad, HASH), Gate::Unreadable);
+        assert_eq!(gate_at(&bad, WANTED), Gate::Unreadable);
     }
 
     #[test]
@@ -320,7 +392,7 @@ mod tests {
 
     #[test]
     fn the_dry_run_line_is_read_back_by_the_gate() {
-        let line = plan_created_line("r", 1, 0xab, 2);
-        assert_eq!(gate_from_text(&line, HASH), Gate::Allowed);
+        let line = plan_created_line("r", 1, 0xab, &[HASH.to_owned()]);
+        assert_eq!(gate_from_text(&line, WANTED), Gate::Allowed);
     }
 }
