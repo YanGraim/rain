@@ -361,7 +361,7 @@ pub fn real_run(
     accepted: &[ItemId],
 ) -> Result<String, CliError> {
     let offered = offer.plan();
-    let trash = PlatformTrash::at(&home.join(".Trash"));
+    let trash = PlatformTrash::at(home.join(".Trash"));
     check_trash(&trash, catalog)?;
     let logs = env
         .platform
