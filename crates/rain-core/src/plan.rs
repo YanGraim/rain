@@ -165,6 +165,14 @@ pub enum PlanError {
     Malformed(&'static str),
 }
 
+/// An item the plan leaves out, and why. The reason is the error the strict
+/// build would have given for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Skipped {
+    pub id: ItemId,
+    pub reason: PlanError,
+}
+
 /// What building a plan reads from the outside world.
 pub struct BuildContext<'a> {
     pub fs: &'a dyn Fs,
@@ -188,6 +196,24 @@ impl Plan {
         mode: Confirmations,
         ctx: &BuildContext,
     ) -> Result<Plan, PlanError> {
+        let (plan, skipped) = Self::build_partial(report, selection, mode, ctx)?;
+        match skipped.into_iter().next() {
+            Some(first) => Err(first.reason),
+            None => Ok(plan),
+        }
+    }
+
+    /// Like [`Plan::build`], but an item that cannot be planned is left out
+    /// with its reason instead of refusing the whole plan (primeiro uso: one
+    /// item gone or busy must not stop the others). Only an empty selection
+    /// and a missing confirmation still refuse everything: the first is a
+    /// caller mistake, the second means the caller did not ask.
+    pub fn build_partial(
+        report: &ScanReport,
+        selection: &Selection,
+        mode: Confirmations,
+        ctx: &BuildContext,
+    ) -> Result<(Plan, Vec<Skipped>), PlanError> {
         let created_at = ctx
             .clock
             .now()
@@ -201,18 +227,25 @@ impl Plan {
         let by_id: HashMap<ItemId, &ScanItem> = report.items.iter().map(|i| (i.id, i)).collect();
         let trash = ctx.home.join(".Trash");
         let mut items = Vec::with_capacity(wanted.len());
+        let mut skipped = Vec::new();
         for id in &wanted {
             let Some(scan) = by_id.get(id) else {
-                return Err(if report.tool_items.iter().any(|t| t.id == *id) {
+                let reason = if report.tool_items.iter().any(|t| t.id == *id) {
                     PlanError::ToolItem(id.0)
                 } else {
                     PlanError::UnknownItem(id.0)
-                });
+                };
+                skipped.push(Skipped { id: *id, reason });
+                continue;
             };
-            items.push(plan_item(scan, report, selection, mode, ctx, &trash)?);
+            match plan_item(scan, report, selection, mode, ctx, &trash) {
+                Ok(item) => items.push(item),
+                Err(e @ PlanError::MissingConfirmation { .. }) => return Err(e),
+                Err(reason) => skipped.push(Skipped { id: *id, reason }),
+            }
         }
         items.sort_by(|a, b| (a.rule, &a.path).cmp(&(b.rule, &b.path)));
-        Ok(Plan {
+        let plan = Plan {
             version: PLAN_VERSION,
             created_at,
             expires_at: created_at.saturating_add(PLAN_TTL_SECS),
@@ -220,7 +253,8 @@ impl Plan {
             plan_hash: plan_hash(&items),
             home: ctx.home.to_path_buf(),
             items,
-        })
+        };
+        Ok((plan, skipped))
     }
 
     /// The executor refuses a plan that expired or that claims to come from
@@ -792,6 +826,15 @@ mod tests {
         Plan::build(report, selection, mode, &ctx)
     }
 
+    fn ctx_of(fx: &Fixture) -> BuildContext<'_> {
+        BuildContext {
+            fs: &fx.fs,
+            protect: &fx.protect,
+            clock: &fx.clock,
+            home: Path::new(HOME),
+        }
+    }
+
     fn select(ids: &[ItemId]) -> Selection {
         Selection {
             ids: ids.to_vec(),
@@ -946,6 +989,73 @@ mod tests {
             reason: ExcludedReason::SharedHardlink,
         });
         assert!(build_with(&fx, &r, &select(&[b]), Confirmations::Required).is_ok());
+    }
+
+    // Primeiro uso, ponto 1:
+    // one item that cannot be planned is left out with its reason; the rest
+    // of the plan still goes on.
+    #[test]
+    fn a_refused_item_is_left_out_and_the_others_are_planned() {
+        let fx = fixture();
+        let mut r = report();
+        r.excluded.push(Excluded {
+            rule: CACHES,
+            path: PathBuf::from("/Users/t/Library/Caches/com.a/inner"),
+            kept_by: NPM,
+            reason: ExcludedReason::InsideItem,
+        });
+        let a = id(CACHES, "/Users/t/Library/Caches/com.a");
+        let b = id(CACHES, "/Users/t/Library/Caches/com.b");
+        let (plan, skipped) =
+            Plan::build_partial(&r, &select(&[a, b]), Confirmations::Required, &ctx_of(&fx))
+                .unwrap();
+        let planned: Vec<ItemId> = plan.items.iter().map(|i| i.id).collect();
+        assert_eq!(planned, vec![b]);
+        assert_eq!(
+            skipped,
+            vec![Skipped {
+                id: a,
+                reason: PlanError::HasExcludedSubtree(a.0),
+            }]
+        );
+    }
+
+    #[test]
+    fn an_item_gone_from_the_report_is_skipped_as_unknown() {
+        let fx = fixture();
+        let bogus = id(CACHES, "/Users/t/Library/Caches/nope");
+        let a = id(CACHES, "/Users/t/Library/Caches/com.a");
+        let (plan, skipped) = Plan::build_partial(
+            &report(),
+            &select(&[bogus, a]),
+            Confirmations::Required,
+            &ctx_of(&fx),
+        )
+        .unwrap();
+        assert_eq!(plan.items.len(), 1);
+        assert_eq!(skipped[0].reason, PlanError::UnknownItem(bogus.0));
+    }
+
+    // Only an empty selection is refused as a whole. A missing confirmation
+    // is still a refusal of the whole plan: the caller must have asked.
+    #[test]
+    fn a_missing_confirmation_still_refuses_the_whole_plan() {
+        let fx = fixture();
+        let low = id(CACHES, "/Users/t/Library/Caches/com.a");
+        let med = id(RUSTUP, "/Users/t/.rustup/toolchains/old");
+        assert_eq!(
+            Plan::build_partial(
+                &report(),
+                &select(&[low, med]),
+                Confirmations::Required,
+                &ctx_of(&fx)
+            )
+            .map(|(p, _)| p.items.len()),
+            Err(PlanError::MissingConfirmation {
+                id: med.0,
+                needed: Risk::Medium
+            })
+        );
     }
 
     #[test]

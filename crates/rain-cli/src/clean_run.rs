@@ -2,14 +2,14 @@
 //! item that needs it, build the final plan, check the dry-run gate on that
 //! plan, run the executor and report what moved.
 
-use crate::clean_log::{gate_at, plan_created_line, FileCleanLog, Gate};
+use crate::clean_log::{gate_at, plan_created_line, shown_ids_at, FileCleanLog, Gate};
 use crate::output::{self, escape_for_terminal};
 use crate::trash::PlatformTrash;
 use crate::{CliError, Env};
 use rain_core::executor::{AppProbe, AppState, Executor, RunRefused, RunReport, Stopped};
 use rain_core::messages::{Catalog, MessageKey};
 use rain_core::model::{ItemId, Risk, RuleId, ScanReport};
-use rain_core::plan::{BuildContext, Confirmations, Plan, Selection};
+use rain_core::plan::{BuildContext, Confirmations, Plan, PlanItem, Selection, Skipped};
 use rain_core::planner::ResolvedRoots;
 use rain_core::protect::ProtectList;
 use rain_core::rule::RuleContext;
@@ -70,7 +70,7 @@ pub fn record_dry_run(env: &Env, plan: &Plan) {
     };
     let path = log_folder(&logs);
     if let Ok(file) = rain_platform::clean_log::CleanLogFile::open(&path) {
-        let line = plan_created_line(&run_id(), now_secs(), plan.plan_hash, plan.items.len());
+        let line = plan_created_line(&run_id(), now_secs(), plan.plan_hash, &item_ids(plan));
         if file.append(&line).is_ok() {
             let _ = file.sync();
         }
@@ -98,7 +98,7 @@ fn ask(
     input: &mut dyn BufRead,
 ) -> Result<(Vec<ItemId>, Selection), CliError> {
     // The preview comes first: what will be moved, its size and its risk.
-    print!("{}", output::render_plan_preview(plan, catalog));
+    print!("{}", output::render_plan_table(plan, catalog));
     let mut accepted_ids = Vec::new();
     let mut confirmed = Vec::new();
     let mut confirmed_high = Vec::new();
@@ -170,15 +170,61 @@ pub fn check_trash(trash: &PlatformTrash, catalog: &Catalog) -> Result<(), CliEr
 }
 
 /// The final plan of a real run: every item that needs a confirmation must
-/// be in the selection, or the plan is refused (`Required`).
+/// be in the selection, or the plan is refused (`Required`). An item that
+/// cannot be planned any more is left out with its reason (primeiro uso).
 pub fn final_plan(
     report: &ScanReport,
     selection: &Selection,
     ctx: &BuildContext,
     catalog: &Catalog,
-) -> Result<Plan, CliError> {
-    Plan::build(report, selection, Confirmations::Required, ctx)
-        .map_err(|e| CliError::Runtime(crate::plan_error_message(&e, catalog)))
+) -> Result<(Plan, Vec<Skipped>), CliError> {
+    Plan::build_partial(report, selection, Confirmations::Required, ctx)
+        .map_err(|e| CliError::Runtime(crate::plan_error_message(&e, report, catalog)))
+}
+
+/// The ids of a plan's items, as the log writes them.
+fn item_ids(plan: &Plan) -> Vec<String> {
+    plan.items
+        .iter()
+        .map(|i| format!("{:016x}", i.id.0))
+        .collect()
+}
+
+/// What a dry run prints: the items it would move, the lines for the items
+/// it leaves out and why, and the next step (primeiro uso, ponto 5).
+pub fn dry_run_text(
+    plan: &Plan,
+    skipped: &[Skipped],
+    report: &ScanReport,
+    catalog: &Catalog,
+) -> String {
+    let left_out = crate::skipped_lines(skipped, report, catalog);
+    if plan.items.is_empty() {
+        return format!("{left_out}{}\n", catalog.get(MessageKey::CleanNothingLeft));
+    }
+    let bytes: u64 = plan.items.iter().map(|i| i.bytes).sum();
+    let summary = catalog
+        .get(MessageKey::CleanDryRunSummary)
+        .replace("{items}", &plan.items.len().to_string())
+        .replace("{size}", &rain_core::size::format_decimal(bytes));
+    format!(
+        "{}{left_out}{summary}\n",
+        output::render_plan_preview(plan, catalog)
+    )
+}
+
+/// Lines for the items a dry run did not show: they appeared after it.
+fn appeared_lines(items: &[PlanItem], catalog: &Catalog) -> String {
+    items
+        .iter()
+        .map(|item| {
+            let path = escape_for_terminal(&item.path.display().to_string());
+            let line = catalog
+                .get(MessageKey::CleanAppearedAfterDryRun)
+                .replace("{path}", &path);
+            format!("{line}\n")
+        })
+        .collect()
 }
 
 /// The real run of `rain clean`. Returns the text to print on success;
@@ -192,6 +238,7 @@ pub fn real_run(
     protect: &ProtectList,
     home: &Path,
     preview: &Plan,
+    skipped: &[Skipped],
     min_age_days: u32,
     user_paths: Vec<PathBuf>,
     input: &mut dyn BufRead,
@@ -201,31 +248,69 @@ pub fn real_run(
     let trash = PlatformTrash::at(&trash_path);
     check_trash(&trash, catalog)?;
 
-    // 2. Ask for each item that needs a confirmation.
-    let (accepted_ids, selection) = ask(preview, catalog, input)?;
+    // 2. Only the items a dry run showed are asked for and can be moved
+    // (primeiro uso, ponto 3). An item that appeared after the dry run is
+    // listed and left in place.
+    let logs = env
+        .platform
+        .resolve(Root::Logs)
+        .map_err(|_| CliError::Runtime(catalog.get(MessageKey::CleanStoppedLog).to_owned()))?;
+    let log_path = log_folder(&logs);
+    let shown = shown_ids_at(&log_path);
+    // Without any dry run in the log, nothing "appeared": the gate below
+    // refuses the run with the right message.
+    let (offered, appeared): (Vec<PlanItem>, Vec<PlanItem>) = if shown.is_empty() {
+        (preview.items.clone(), Vec::new())
+    } else {
+        preview
+            .items
+            .iter()
+            .cloned()
+            .partition(|i| shown.contains(&format!("{:016x}", i.id.0)))
+    };
+    let appeared_text = appeared_lines(&appeared, catalog);
+    let left_out_before = crate::skipped_lines(skipped, report, catalog);
+    if offered.is_empty() {
+        return Err(CliError::Runtime(format!(
+            "{appeared_text}{left_out_before}{}",
+            catalog.get(MessageKey::CleanNothingLeft)
+        )));
+    }
+    print!("{appeared_text}");
+    let offered = Plan {
+        items: offered,
+        ..preview.clone()
+    };
+    let (accepted_ids, selection) = ask(&offered, catalog, input)?;
     if accepted_ids.is_empty() {
-        return Err(CliError::Runtime(
-            catalog.get(MessageKey::CleanNoneConfirmed).to_owned(),
-        ));
+        return Err(CliError::Runtime(format!(
+            "{left_out_before}{}",
+            catalog.get(MessageKey::CleanNoneConfirmed)
+        )));
     }
 
-    // 3. The final plan: the dry run gate is checked on this plan's hash.
+    // 3. The final plan: an item that can no longer be planned is left out.
     let ctx = BuildContext {
         fs: env.fs,
         protect,
         clock: env.clock,
         home,
     };
-    let plan = final_plan(report, &selection, &ctx, catalog)?;
+    let (plan, left_out) = final_plan(report, &selection, &ctx, catalog)?;
+    let all_left_out: Vec<Skipped> = skipped.iter().cloned().chain(left_out).collect();
+    let notes = crate::skipped_lines(&all_left_out, report, catalog);
+    if plan.items.is_empty() {
+        return Err(CliError::Runtime(format!(
+            "{notes}{}",
+            catalog.get(MessageKey::CleanNothingLeft)
+        )));
+    }
 
-    // 4. The gate: the dry run of this exact plan, or a finished real run.
-    let logs = env
-        .platform
-        .resolve(Root::Logs)
-        .map_err(|_| CliError::Runtime(catalog.get(MessageKey::CleanStoppedLog).to_owned()))?;
-    let log_path = log_folder(&logs);
-    let hash = format!("{:016x}", plan.plan_hash);
-    match gate_at(&log_path, &hash) {
+    // 4. The gate: every item of this plan was shown by a dry run, or a real
+    // run has already finished.
+    let wanted = item_ids(&plan);
+    let wanted: Vec<&str> = wanted.iter().map(String::as_str).collect();
+    match gate_at(&log_path, &wanted) {
         Gate::Allowed => {}
         Gate::NeedsDryRun => {
             return Err(CliError::Runtime(
@@ -275,12 +360,14 @@ pub fn real_run(
         RunRefused::Log => CliError::Runtime(catalog.get(MessageKey::CleanStoppedLog).to_owned()),
         other => CliError::Runtime(other.to_string()),
     })?;
-    finish(&outcome, catalog)
+    finish(&outcome, catalog, &notes)
 }
 
 /// What the run did, as text, and the exit code it ends with.
-fn finish(report: &RunReport, catalog: &Catalog) -> Result<String, CliError> {
+fn finish(report: &RunReport, catalog: &Catalog, notes: &str) -> Result<String, CliError> {
     let mut text = String::new();
+    // Items left out before the run, each with its reason.
+    text.push_str(notes);
     for moved in &report.moved {
         let line = catalog
             .get(MessageKey::CleanMovedLine)
@@ -412,7 +499,7 @@ mod tests {
     #[test]
     fn a_clean_run_is_ok_and_a_stopped_one_carries_its_exit_code() {
         let catalog = Catalog::en().unwrap();
-        let ok = finish(&report(1, None, ExitCode::Done), &catalog).unwrap();
+        let ok = finish(&report(1, None, ExitCode::Done), &catalog, "").unwrap();
         assert!(ok.contains("1 items") || ok.contains("1 item"), "{ok}");
         assert!(ok.contains("x0"), "the trash name is shown: {ok}");
         match finish(
@@ -425,6 +512,7 @@ mod tests {
                 ExitCode::SafetyStop,
             ),
             &catalog,
+            "",
         ) {
             Err(CliError::Finished { code, .. }) => assert_eq!(code, 4),
             other => panic!("expected Finished 4, got {other:?}"),
@@ -439,6 +527,7 @@ mod tests {
                 ExitCode::TrashFailure,
             ),
             &catalog,
+            "",
         ) {
             Err(CliError::Finished { code, .. }) => assert_eq!(code, 5),
             other => panic!("expected Finished 5, got {other:?}"),
@@ -457,7 +546,7 @@ mod tests {
             }),
             ExitCode::SafetyStop,
         );
-        match finish(&r, &catalog) {
+        match finish(&r, &catalog, "") {
             Err(CliError::Finished { code, text }) => {
                 assert_eq!(code, 4);
                 assert!(text.contains("other"), "{text}");
@@ -612,6 +701,7 @@ mod end_to_end {
             &protect,
             home,
             preview,
+            &[],
             0,
             Vec::new(),
             &mut Cursor::new(answers.as_bytes().to_vec()),
@@ -630,6 +720,137 @@ mod end_to_end {
 
     /// Without `--dry-run` the real run goes on, and the dry-run gate is what
     /// stops it when the log has no plan: nothing is asked, nothing moves.
+    // Every item of a fresh scan, planned without recording a dry run: this is
+    // the plan a real run gets when the user did not see one of its items.
+    fn plan_every_item(env: &Env, catalog: &Catalog, home: &Path) -> (ScanReport, Plan) {
+        let report = scan(env, &["sys.logs"], catalog);
+        let protect = ProtectList::builtin(env.platform)
+            .unwrap()
+            .with_identities(env.fs);
+        let ctx = BuildContext {
+            fs: env.fs,
+            protect: &protect,
+            clock: env.clock,
+            home,
+        };
+        let all = Selection {
+            ids: report.items.iter().map(|i| i.id).collect(),
+            ..Selection::default()
+        };
+        let plan = Plan::build(&report, &all, Confirmations::Preview, &ctx).unwrap();
+        (report, plan)
+    }
+
+    // Primeiro uso (ADR 0006, emenda 3): A is shown by the dry run, B appears
+    // after it. A real run that accepts what it offers moves A and leaves B.
+    #[test]
+    fn an_item_that_appears_after_the_dry_run_is_not_moved() {
+        let s = sandbox();
+        fixtures(&s.home);
+        let p = platform(&s.home, false);
+        let e = env(&p);
+        let catalog = Catalog::en().unwrap();
+        let report = scan(&e, &["sys.logs"], &catalog);
+        let _ = dry_run(&e, &report, &s.home);
+        std::fs::create_dir_all(s.home.join("Library/Logs/novo")).unwrap();
+        std::fs::write(s.home.join("Library/Logs/novo/n.log"), b"n").unwrap();
+        let (report2, plan) = plan_every_item(&e, &catalog, &s.home);
+        real(&e, &catalog, &report2, &plan, &s.home, "s\ns\n", false).unwrap();
+        assert!(
+            !s.home.join("Library/Logs/app").exists(),
+            "shown item moved"
+        );
+        assert!(
+            s.home.join("Library/Logs/novo/n.log").exists(),
+            "appeared item stays"
+        );
+    }
+
+    // The same, with a real run already finished in the log: the dry-run
+    // gate no longer applies, but the item that was not shown still stays.
+    #[test]
+    fn an_item_that_appears_after_the_dry_run_is_not_moved_after_a_real_run() {
+        let s = sandbox();
+        fixtures(&s.home);
+        let p = platform(&s.home, false);
+        let e = env(&p);
+        let catalog = Catalog::en().unwrap();
+        let report = scan(&e, &["sys.logs"], &catalog);
+        let _ = dry_run(&e, &report, &s.home);
+        {
+            use std::io::Write;
+            let log = s.home.join("Library/Logs/Rain/clean.jsonl");
+            let mut f = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
+            writeln!(f, "{{\"event\":\"run_finished\",\"dry_run\":false}}").unwrap();
+        }
+        std::fs::create_dir_all(s.home.join("Library/Logs/novo")).unwrap();
+        std::fs::write(s.home.join("Library/Logs/novo/n.log"), b"n").unwrap();
+        let (report2, plan) = plan_every_item(&e, &catalog, &s.home);
+        real(&e, &catalog, &report2, &plan, &s.home, "s\ns\n", false).unwrap();
+        assert!(
+            !s.home.join("Library/Logs/app").exists(),
+            "shown item moved"
+        );
+        assert!(
+            s.home.join("Library/Logs/novo/n.log").exists(),
+            "appeared item stays"
+        );
+    }
+
+    // The reasons of the items left out are printed, not only named in the
+    // summary, when nothing is offered or nothing is confirmed.
+    #[test]
+    fn the_reasons_are_in_the_error_when_nothing_is_offered_or_confirmed() {
+        let s = sandbox();
+        fixtures(&s.home);
+        let p = platform(&s.home, false);
+        let e = env(&p);
+        let catalog = Catalog::en().unwrap();
+        let (report, plan) = plan_every_item(&e, &catalog, &s.home);
+        let item = report.items[0].clone();
+        let skipped = vec![Skipped {
+            id: item.id,
+            reason: rain_core::plan::PlanError::HasExcludedSubtree(item.id.0),
+        }];
+        let protect = ProtectList::builtin(e.platform)
+            .unwrap()
+            .with_identities(e.fs);
+        let run = |preview: &Plan, answers: &str| {
+            real_run(
+                &e,
+                &catalog,
+                &AtomicBool::new(false),
+                &report,
+                &protect,
+                &s.home,
+                preview,
+                &skipped,
+                0,
+                Vec::new(),
+                &mut Cursor::new(answers.as_bytes().to_vec()),
+            )
+        };
+        let path = item.path.display().to_string();
+
+        let nothing = Plan {
+            items: Vec::new(),
+            ..plan.clone()
+        };
+        let msg = crate::error_message(&run(&nothing, "s\n").unwrap_err(), &catalog);
+        assert!(msg.contains(&path), "{msg}");
+        assert!(
+            msg.contains(catalog.get(MessageKey::CleanNothingLeft)),
+            "{msg}"
+        );
+
+        let msg = crate::error_message(&run(&plan, "n\n").unwrap_err(), &catalog);
+        assert!(msg.contains(&path), "{msg}");
+        assert!(
+            msg.contains(catalog.get(MessageKey::CleanNoneConfirmed)),
+            "{msg}"
+        );
+    }
+
     #[test]
     fn a_real_clean_with_no_dry_run_in_the_log_is_stopped_by_the_gate() {
         let s = sandbox();
@@ -802,22 +1023,23 @@ mod end_to_end {
     }
 
     #[test]
-    fn a_run_whose_items_differ_from_the_dry_run_needs_a_new_dry_run() {
+    fn a_subset_of_the_dry_run_is_cleaned_without_a_new_dry_run() {
         let s = sandbox();
         fixtures(&s.home);
         let p = platform(&s.home, false);
         let e = env(&p);
         let catalog = Catalog::en().unwrap();
-        // The dry run sees the low item and the medium one; the user declines
-        // the medium one now, so the plan changes and needs a new dry run.
+        // The dry run shows the low item and the medium one; the user declines
+        // the medium one now. What is left is a subset of what was shown, so it
+        // is cleaned and the medium one stays where it is.
         let both = scan(&e, &["sys.logs", "pkg.go-mod"], &catalog);
         let preview = dry_run(&e, &both, &s.home);
-        let err = real(&e, &catalog, &both, &preview, &s.home, "n\ns\n", false).unwrap_err();
+        real(&e, &catalog, &both, &preview, &s.home, "n\ns\n", false).unwrap();
+        assert!(!s.home.join("Library/Logs/app").exists(), "low item moved");
         assert!(
-            matches!(&err, CliError::Runtime(m) if m.contains("--dry-run")),
-            "{err:?}"
+            s.home.join("go/pkg/mod/cache/x").exists(),
+            "declined item stays"
         );
-        assert!(s.home.join("Library/Logs/app").exists(), "nothing moved");
     }
 
     #[test]
@@ -901,5 +1123,28 @@ mod end_to_end {
         let err = real(&e, &catalog, &report, &preview, &s.home, "", false).unwrap_err();
         assert_eq!(err.exit_code(), 5);
         assert!(s.home.join("Library/Logs/app").exists());
+    }
+}
+
+#[cfg(test)]
+mod excluded_message {
+    use rain_core::messages::{Catalog, Locale, MessageKey};
+
+    // Primeiro uso: the message for an outer item that holds an
+    // item of another rule says the inner items are offered separately.
+    #[test]
+    fn the_outer_item_message_says_the_inner_items_are_offered_separately() {
+        let en = Catalog::for_locale(Locale::En).unwrap();
+        assert!(en
+            .get(MessageKey::CleanErrorExcluded)
+            .contains("offered separately"));
+        let pt = Catalog::for_locale(Locale::PtBr).unwrap();
+        assert!(pt
+            .get(MessageKey::CleanErrorExcluded)
+            .contains("oferecidos à parte"));
+        let es = Catalog::for_locale(Locale::Es).unwrap();
+        assert!(es
+            .get(MessageKey::CleanErrorExcluded)
+            .contains("se ofrecen aparte"));
     }
 }

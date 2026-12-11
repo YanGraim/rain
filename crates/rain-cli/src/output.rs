@@ -88,10 +88,18 @@ pub fn render_table(report: &ScanReport, catalog: &Catalog) -> String {
     out
 }
 
-/// What `rain clean --dry-run` shows: each planned item with its size, how
-/// many need a confirmation or an app closed, the plan id and its window.
-/// Paths come from the disk and are escaped (FR-010).
+/// What `rain clean --dry-run` shows: the plan table and the note that
+/// nothing was moved. Paths come from the disk and are escaped (FR-010).
 pub fn render_plan_preview(plan: &Plan, catalog: &Catalog) -> String {
+    let mut out = render_plan_table(plan, catalog);
+    out.push_str(catalog.get(MessageKey::CleanDryRunNote));
+    out.push('\n');
+    out
+}
+
+/// The plan table without the dry-run note: used before a real run, where
+/// the items are about to be moved.
+pub fn render_plan_table(plan: &Plan, catalog: &Catalog) -> String {
     let header = [
         catalog.get(MessageKey::TableHeaderRule).to_owned(),
         catalog.get(MessageKey::TableHeaderPath).to_owned(),
@@ -161,7 +169,6 @@ pub fn render_plan_preview(plan: &Plan, catalog: &Catalog) -> String {
                 .replace("{count}", &apps.to_string()),
         );
     }
-    line(catalog.get(MessageKey::CleanDryRunNote).to_owned());
     out
 }
 
