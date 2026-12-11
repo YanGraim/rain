@@ -9,7 +9,7 @@ use crate::{CliError, Env};
 use rain_core::executor::{AppProbe, AppState, Executor, RunRefused, RunReport, Stopped};
 use rain_core::messages::{Catalog, MessageKey};
 use rain_core::model::{ItemId, Risk, RuleId, ScanReport};
-use rain_core::plan::{BuildContext, Confirmations, Plan, PlanItem, Selection, Skipped};
+use rain_core::plan::{BuildContext, Confirmations, Plan, PlanError, PlanItem, Selection, Skipped};
 use rain_core::planner::ResolvedRoots;
 use rain_core::protect::ProtectList;
 use rain_core::rule::RuleContext;
@@ -198,7 +198,17 @@ pub fn dry_run_text(
     report: &ScanReport,
     catalog: &Catalog,
 ) -> String {
-    let left_out = crate::skipped_lines(skipped, report, catalog);
+    // An outer item whose inner item is in the list needs no warning: the
+    // inner item is offered on its own. The plan itself does not change.
+    let offered: Vec<&Path> = plan.items.iter().map(|i| i.path.as_path()).collect();
+    let shown_skipped = without_covered_exclusions(skipped, &offered, |id| {
+        report
+            .items
+            .iter()
+            .find(|i| i.id == id)
+            .map(|i| i.path.clone())
+    });
+    let left_out = crate::skipped_lines(&shown_skipped, report, catalog);
     if plan.items.is_empty() {
         return format!("{left_out}{}\n", catalog.get(MessageKey::CleanNothingLeft));
     }
@@ -211,6 +221,31 @@ pub fn dry_run_text(
         "{}{left_out}{summary}\n",
         output::render_plan_preview(plan, catalog)
     )
+}
+
+/// Drops the `HasExcludedSubtree` reason of an item when an offered item
+/// lies inside it. Other reasons, and exclusions with no offered inner
+/// item, are kept.
+fn without_covered_exclusions(
+    skipped: &[Skipped],
+    offered: &[&Path],
+    path_of: impl Fn(ItemId) -> Option<PathBuf>,
+) -> Vec<Skipped> {
+    skipped
+        .iter()
+        .filter(|s| {
+            let PlanError::HasExcludedSubtree(_) = s.reason else {
+                return true;
+            };
+            let Some(outer) = path_of(s.id) else {
+                return true;
+            };
+            !offered
+                .iter()
+                .any(|inner| *inner != outer.as_path() && inner.starts_with(&outer))
+        })
+        .cloned()
+        .collect()
 }
 
 /// Lines for the items a dry run did not show: they appeared after it.
@@ -1123,6 +1158,62 @@ mod end_to_end {
         let err = real(&e, &catalog, &report, &preview, &s.home, "", false).unwrap_err();
         assert_eq!(err.exit_code(), 5);
         assert!(s.home.join("Library/Logs/app").exists());
+    }
+}
+
+#[cfg(test)]
+mod covered_exclusions {
+    use super::without_covered_exclusions;
+    use rain_core::model::ItemId;
+    use rain_core::plan::{PlanError, Skipped};
+    use std::path::{Path, PathBuf};
+
+    fn lookup(id: ItemId) -> Option<PathBuf> {
+        match id.0 {
+            1 => Some(PathBuf::from("/h/Library/Caches/Outer")),
+            2 => Some(PathBuf::from("/h/Library/Caches/Other")),
+            _ => None,
+        }
+    }
+
+    // Dry run: the outer item is left out because it holds an item of
+    // another rule, and that inner item is in the list: no warning for it.
+    #[test]
+    fn the_warning_is_hidden_when_an_inner_item_is_offered() {
+        let skipped = vec![Skipped {
+            id: ItemId(1),
+            reason: PlanError::HasExcludedSubtree(1),
+        }];
+        let offered = [Path::new("/h/Library/Caches/Outer/inner")];
+        assert!(without_covered_exclusions(&skipped, &offered, lookup).is_empty());
+    }
+
+    // No inner item offered: the warning stays.
+    #[test]
+    fn the_warning_stays_when_no_inner_item_is_offered() {
+        let skipped = vec![Skipped {
+            id: ItemId(1),
+            reason: PlanError::HasExcludedSubtree(1),
+        }];
+        let offered = [Path::new("/h/Library/Caches/Other/x")];
+        assert_eq!(
+            without_covered_exclusions(&skipped, &offered, lookup),
+            skipped
+        );
+    }
+
+    // Other reasons are never hidden.
+    #[test]
+    fn other_reasons_are_kept_even_when_an_inner_item_is_offered() {
+        let skipped = vec![Skipped {
+            id: ItemId(1),
+            reason: PlanError::Gone(1),
+        }];
+        let offered = [Path::new("/h/Library/Caches/Outer/inner")];
+        assert_eq!(
+            without_covered_exclusions(&skipped, &offered, lookup),
+            skipped
+        );
     }
 }
 
