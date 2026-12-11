@@ -6,6 +6,10 @@ license.workspace = true
 repository.workspace = true
 publish = false
 
+[lib]
+name = "rain_cli"
+path = "src/lib.rs"
+
 [[bin]]
 name = "rain"
 path = "src/main.rs"

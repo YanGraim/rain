@@ -92,16 +92,14 @@ fn accepted(answer: &str) -> bool {
 
 /// Asks, one by one, for each item that needs a confirmation. Returns the ids
 /// the user accepted, and those accepted for medium and high risk.
-fn ask(
+pub fn confirm_items(
     plan: &Plan,
     catalog: &Catalog,
     input: &mut dyn BufRead,
-) -> Result<(Vec<ItemId>, Selection), CliError> {
+) -> Result<Vec<ItemId>, CliError> {
     // The preview comes first: what will be moved, its size and its risk.
     print!("{}", output::render_plan_table(plan, catalog));
     let mut accepted_ids = Vec::new();
-    let mut confirmed = Vec::new();
-    let mut confirmed_high = Vec::new();
     for item in &plan.items {
         let path = escape_for_terminal(&item.path.display().to_string());
         let question = match item.risk {
@@ -128,19 +126,30 @@ fn ask(
         // Only an explicit yes counts: an empty answer or end of input is no.
         if accepted(&line) {
             accepted_ids.push(item.id);
-            match item.risk {
-                Risk::Low => {}
-                Risk::Medium => confirmed.push(item.id),
-                Risk::High => confirmed_high.push(item.id),
-            }
         }
     }
-    let selection = Selection {
-        ids: accepted_ids.clone(),
+    Ok(accepted_ids)
+}
+
+/// The selection the core needs, from the ids the user accepted. Medium and
+/// high items are confirmed by the same answer that accepted them.
+pub fn selection_for(offered: &Plan, accepted: &[ItemId]) -> Selection {
+    let mut ids = Vec::new();
+    let mut confirmed = Vec::new();
+    let mut confirmed_high = Vec::new();
+    for item in offered.items.iter().filter(|i| accepted.contains(&i.id)) {
+        ids.push(item.id);
+        match item.risk {
+            Risk::Low => {}
+            Risk::Medium => confirmed.push(item.id),
+            Risk::High => confirmed_high.push(item.id),
+        }
+    }
+    Selection {
+        ids,
         confirmed,
         confirmed_high,
-    };
-    Ok((accepted_ids, selection))
+    }
 }
 
 /// What the user loses when an item of `rule` goes, from the rule's
@@ -227,10 +236,10 @@ fn appeared_lines(items: &[PlanItem], catalog: &Catalog) -> String {
         .collect()
 }
 
-/// The real run of `rain clean`. Returns the text to print on success;
-/// a stop or a non-zero outcome is `CliError::Finished`.
+/// Test helper: the whole run as the CLI does it, with answers on a reader.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
-pub fn real_run(
+pub fn answered_run(
     env: &Env,
     catalog: &Catalog,
     cancel: &AtomicBool,
@@ -241,8 +250,57 @@ pub fn real_run(
     skipped: &[Skipped],
     min_age_days: u32,
     user_paths: Vec<PathBuf>,
-    input: &mut dyn BufRead,
+    answers: &str,
 ) -> Result<String, CliError> {
+    let offer = offer(env, catalog, report, skipped, preview, home)?;
+    let accepted = confirm_items(
+        offer.plan(),
+        catalog,
+        &mut std::io::Cursor::new(answers.as_bytes().to_vec()),
+    )?;
+    real_run(
+        env,
+        catalog,
+        cancel,
+        report,
+        protect,
+        home,
+        &offer,
+        skipped,
+        min_age_days,
+        user_paths,
+        &accepted,
+    )
+}
+
+/// What a real run offers to confirm: the items a dry run showed. An item
+/// that appeared after the dry run is listed in `appeared_text` and left in
+/// place. Nothing is printed here.
+pub struct Offer {
+    plan: Plan,
+    appeared_text: String,
+}
+
+impl Offer {
+    /// The items the dry run showed, and the only ones a real run may move.
+    pub fn plan(&self) -> &Plan {
+        &self.plan
+    }
+
+    /// Lines for the items that appeared after the dry run: not offered.
+    pub fn appeared_text(&self) -> &str {
+        &self.appeared_text
+    }
+}
+
+pub fn offer(
+    env: &Env,
+    catalog: &Catalog,
+    report: &ScanReport,
+    skipped: &[Skipped],
+    preview: &Plan,
+    home: &Path,
+) -> Result<Offer, CliError> {
     // 1. The Trash must open before anything is asked.
     let trash_path = home.join(".Trash");
     let trash = PlatformTrash::at(&trash_path);
@@ -257,8 +315,8 @@ pub fn real_run(
         .map_err(|_| CliError::Runtime(catalog.get(MessageKey::CleanStoppedLog).to_owned()))?;
     let log_path = log_folder(&logs);
     let shown = shown_ids_at(&log_path);
-    // Without any dry run in the log, nothing "appeared": the gate below
-    // refuses the run with the right message.
+    // Without any dry run in the log, nothing "appeared": the gate in the
+    // real run refuses it with the right message.
     let (offered, appeared): (Vec<PlanItem>, Vec<PlanItem>) = if shown.is_empty() {
         (preview.items.clone(), Vec::new())
     } else {
@@ -276,13 +334,43 @@ pub fn real_run(
             catalog.get(MessageKey::CleanNothingLeft)
         )));
     }
-    print!("{appeared_text}");
-    let offered = Plan {
-        items: offered,
-        ..preview.clone()
-    };
-    let (accepted_ids, selection) = ask(&offered, catalog, input)?;
-    if accepted_ids.is_empty() {
+    Ok(Offer {
+        plan: Plan {
+            items: offered,
+            ..preview.clone()
+        },
+        appeared_text,
+    })
+}
+
+/// The real run of `rain clean`, with the ids the user accepted from an
+/// `Offer`. Returns the text to print on success; a stop or a non-zero
+/// outcome is `CliError::Finished`. Neither prints nor reads input.
+#[allow(clippy::too_many_arguments)]
+pub fn real_run(
+    env: &Env,
+    catalog: &Catalog,
+    cancel: &AtomicBool,
+    report: &ScanReport,
+    protect: &ProtectList,
+    home: &Path,
+    offer: &Offer,
+    skipped: &[Skipped],
+    min_age_days: u32,
+    user_paths: Vec<PathBuf>,
+    accepted: &[ItemId],
+) -> Result<String, CliError> {
+    let offered = offer.plan();
+    let trash = PlatformTrash::at(home.join(".Trash"));
+    check_trash(&trash, catalog)?;
+    let logs = env
+        .platform
+        .resolve(Root::Logs)
+        .map_err(|_| CliError::Runtime(catalog.get(MessageKey::CleanStoppedLog).to_owned()))?;
+    let log_path = log_folder(&logs);
+    let left_out_before = crate::skipped_lines(skipped, report, catalog);
+    let selection = selection_for(offered, accepted);
+    if selection.ids.is_empty() {
         return Err(CliError::Runtime(format!(
             "{left_out_before}{}",
             catalog.get(MessageKey::CleanNoneConfirmed)
@@ -591,7 +679,6 @@ mod end_to_end {
     use rain_core::model::ScanReport;
     use rain_core::tools::NoTools;
     use rain_platform::{FakePlatform, Os};
-    use std::io::Cursor;
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     use std::sync::atomic::AtomicBool;
 
@@ -693,7 +780,7 @@ mod end_to_end {
         let protect = ProtectList::builtin(env.platform)
             .unwrap()
             .with_identities(env.fs);
-        real_run(
+        answered_run(
             env,
             catalog,
             &AtomicBool::new(cancel),
@@ -704,7 +791,7 @@ mod end_to_end {
             &[],
             0,
             Vec::new(),
-            &mut Cursor::new(answers.as_bytes().to_vec()),
+            answers,
         )
     }
 
@@ -816,7 +903,7 @@ mod end_to_end {
             .unwrap()
             .with_identities(e.fs);
         let run = |preview: &Plan, answers: &str| {
-            real_run(
+            answered_run(
                 &e,
                 &catalog,
                 &AtomicBool::new(false),
@@ -827,7 +914,7 @@ mod end_to_end {
                 &skipped,
                 0,
                 Vec::new(),
-                &mut Cursor::new(answers.as_bytes().to_vec()),
+                answers,
             )
         };
         let path = item.path.display().to_string();
