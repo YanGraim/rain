@@ -277,8 +277,8 @@ fn clean_output(
     }
     let user_paths = args::resolve_paths(env.fs, &env.cwd, &args.paths).unwrap_or_default();
     let offer = clean_run::offer(env, catalog, &report, &skipped, &plan, &home)?;
-    print!("{}", offer.appeared_text);
-    let accepted = clean_run::confirm_items(&offer.plan, catalog, &mut std::io::stdin().lock())?;
+    print!("{}", offer.appeared_text());
+    let accepted = clean_run::confirm_items(offer.plan(), catalog, &mut std::io::stdin().lock())?;
     clean_run::real_run(
         env,
         catalog,
@@ -286,7 +286,7 @@ fn clean_output(
         &report,
         &protect,
         &home,
-        &offer.plan,
+        &offer,
         &skipped,
         args.min_age_days,
         user_paths,

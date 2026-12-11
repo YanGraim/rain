@@ -236,8 +236,6 @@ fn appeared_lines(items: &[PlanItem], catalog: &Catalog) -> String {
         .collect()
 }
 
-/// The real run of `rain clean`. Returns the text to print on success;
-/// a stop or a non-zero outcome is `CliError::Finished`.
 /// Test helper: the whole run as the CLI does it, with answers on a reader.
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
@@ -256,7 +254,7 @@ pub fn answered_run(
 ) -> Result<String, CliError> {
     let offer = offer(env, catalog, report, skipped, preview, home)?;
     let accepted = confirm_items(
-        &offer.plan,
+        offer.plan(),
         catalog,
         &mut std::io::Cursor::new(answers.as_bytes().to_vec()),
     )?;
@@ -267,7 +265,7 @@ pub fn answered_run(
         report,
         protect,
         home,
-        &offer.plan,
+        &offer,
         skipped,
         min_age_days,
         user_paths,
@@ -279,8 +277,20 @@ pub fn answered_run(
 /// that appeared after the dry run is listed in `appeared_text` and left in
 /// place. Nothing is printed here.
 pub struct Offer {
-    pub plan: Plan,
-    pub appeared_text: String,
+    plan: Plan,
+    appeared_text: String,
+}
+
+impl Offer {
+    /// The items the dry run showed, and the only ones a real run may move.
+    pub fn plan(&self) -> &Plan {
+        &self.plan
+    }
+
+    /// Lines for the items that appeared after the dry run: not offered.
+    pub fn appeared_text(&self) -> &str {
+        &self.appeared_text
+    }
 }
 
 pub fn offer(
@@ -333,8 +343,9 @@ pub fn offer(
     })
 }
 
-/// The real run, with the ids the user accepted from `offered`. The data
-/// comes in as arguments: this function neither prints nor reads input.
+/// The real run of `rain clean`, with the ids the user accepted from an
+/// `Offer`. Returns the text to print on success; a stop or a non-zero
+/// outcome is `CliError::Finished`. Neither prints nor reads input.
 #[allow(clippy::too_many_arguments)]
 pub fn real_run(
     env: &Env,
@@ -343,14 +354,15 @@ pub fn real_run(
     report: &ScanReport,
     protect: &ProtectList,
     home: &Path,
-    offered: &Plan,
+    offer: &Offer,
     skipped: &[Skipped],
     min_age_days: u32,
     user_paths: Vec<PathBuf>,
     accepted: &[ItemId],
 ) -> Result<String, CliError> {
-    let trash_path = home.join(".Trash");
-    let trash = PlatformTrash::at(&trash_path);
+    let offered = offer.plan();
+    let trash = PlatformTrash::at(&home.join(".Trash"));
+    check_trash(&trash, catalog)?;
     let logs = env
         .platform
         .resolve(Root::Logs)
