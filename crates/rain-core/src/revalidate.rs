@@ -125,6 +125,7 @@ fn check(item: &PlanItem, ctx: &Revalidation) -> Result<(), Outcome> {
     if ctx.protect.user_data_alias_on(ctx.fs, path).is_some() {
         return Err(stop(Stop::UserData));
     }
+    second_name(&meta, ctx)?;
     // `~/.claude` holds the user's history, so nothing there is moved, with
     // one exception: what sits strictly below a folder the rule itself names
     // as a root (the Claude Code cache and log rules), which is what a scan
@@ -250,6 +251,20 @@ fn replay(rule: &dyn FileRule, root: &Path, path: &Path, ctx: &Revalidation) -> 
     true
 }
 
+/// #115: an entry with a second name (a hard link) is the same data as a
+/// protected file when its `(dev, ino)` is one of them. Without a complete
+/// list of those files, such an entry is skipped rather than moved.
+fn second_name(meta: &crate::fs::Metadata, ctx: &Revalidation) -> Result<(), Outcome> {
+    if meta.is_dir || meta.nlink <= 1 {
+        return Ok(());
+    }
+    match ctx.protect.linked_protected(ctx.fs, ctx.max_entries) {
+        Some(ids) if ids.contains(&(meta.dev, meta.ino)) => Err(Outcome::Stop(Stop::Protected)),
+        Some(_) => Ok(()),
+        None => Err(Outcome::Skip(Skip::Unverifiable)),
+    }
+}
+
 /// Reads what is inside the item without following a link: no protected
 /// entry or alias of one, nothing on another volume, within the entry budget.
 fn read_inside(path: &Path, meta: &crate::fs::Metadata, ctx: &Revalidation) -> Result<(), Outcome> {
@@ -280,6 +295,12 @@ fn read_inside(path: &Path, meta: &crate::fs::Metadata, ctx: &Revalidation) -> R
                 || ctx.protect.user_data_alias(&child.path, &meta).is_some()
             {
                 return Err(Outcome::Stop(Stop::ProtectedInside));
+            }
+            if let Err(outcome) = second_name(&meta, ctx) {
+                return Err(match outcome {
+                    Outcome::Stop(Stop::Protected) => Outcome::Stop(Stop::ProtectedInside),
+                    other => other,
+                });
             }
             // A link is only a name, on the volume of the folder that holds it.
             if meta.dev != volume && !meta.is_symlink {
@@ -797,6 +818,118 @@ mod tests {
         assert_eq!(
             check(&fs_of(&e, &[]), &item),
             Outcome::Stop(Stop::ProtectedInside)
+        );
+    }
+
+    // #115: a second name (hard link) for a protected file is the same data.
+    // Only entries with more than one name are checked against the protected
+    // files; nothing else under a protected root is read.
+    const KEY: &str = "/Users/t/Library/Caches/com.a/key";
+    const SSH_ID_INO: u64 = 21;
+
+    /// `entries()` where `~/.ssh/id` has a second name, `KEY` (in the cache).
+    fn protected_has_a_second_name() -> Entries {
+        let mut e = with("/Users/t/.ssh/id", md(false, SSH_ID_INO, 2, 7, 200));
+        e.push((KEY.to_owned(), md(false, SSH_ID_INO, 2, 7, 200)));
+        e
+    }
+
+    #[test]
+    fn a_hardlink_to_a_protected_file_inside_the_item_stops_the_run() {
+        let fs = fs_of(&protected_has_a_second_name(), &[]);
+        assert_eq!(
+            check(&fs, &item_of(&fs, CACHES, COM_A)),
+            Outcome::Stop(Stop::ProtectedInside)
+        );
+    }
+
+    #[test]
+    fn an_item_that_is_a_hardlink_to_a_protected_file_is_refused() {
+        let fs = fs_of(&protected_has_a_second_name(), &[]);
+        assert_eq!(
+            check(&fs, &item_of(&fs, CACHES, KEY)),
+            Outcome::Stop(Stop::Protected)
+        );
+    }
+
+    #[test]
+    fn a_link_count_above_one_that_is_not_protected_is_clear() {
+        let key_b = "/Users/t/Library/Caches/com.b/key";
+        let mut e = entries();
+        e.push((key_b.to_owned(), md(false, 90, 2, 7, 200)));
+        let fs = fs_of(&e, &[]);
+        assert_eq!(check(&fs, &item_of(&fs, CACHES, COM_A)), Outcome::Clear);
+        assert_eq!(
+            check(&fs, &item_of(&fs, CACHES, "/Users/t/Library/Caches/com.b")),
+            Outcome::Clear
+        );
+    }
+
+    #[test]
+    fn an_unreadable_protected_root_skips_only_items_with_a_second_name() {
+        let mut e = entries();
+        e.push((KEY.to_owned(), md(false, 90, 2, 7, 200)));
+        let mut fs = fs_of(&e, &[]);
+        fs.fail_with("/Users/t/.ssh", std::io::ErrorKind::PermissionDenied);
+        assert_eq!(
+            check(&fs, &item_of(&fs, CACHES, COM_A)),
+            Outcome::Skip(Skip::Unverifiable)
+        );
+        assert_eq!(
+            check(&fs, &item_of(&fs, CACHES, "/Users/t/Library/Caches/com.b")),
+            Outcome::Clear
+        );
+    }
+
+    // #115, Claude Code old versions: a binary that gained a second name is no
+    // longer a plain single-link file, so the rule stops claiming it.
+    #[test]
+    fn a_claude_version_that_gained_a_second_name_is_not_claimed() {
+        const OLD_VERSIONS: RuleId = RuleId::new("ai.claude-code.old-versions");
+        let version = "/Users/t/.local/share/claude/versions/1.0.0";
+        let mut e = entries();
+        for dir in [
+            "/Users/t/.local",
+            "/Users/t/.local/bin",
+            "/Users/t/.local/share",
+            "/Users/t/.local/share/claude",
+            "/Users/t/.local/share/claude/versions",
+        ] {
+            e.push((dir.to_owned(), md(true, 100, 2, 7, 200)));
+        }
+        // 2.0.0 is the one the launcher runs; 1.0.0 is an old version.
+        e.push((version.to_owned(), md(false, 104, 1, 7, 200)));
+        e.push((
+            "/Users/t/.local/share/claude/versions/2.0.0".to_owned(),
+            md(false, 105, 1, 7, 200),
+        ));
+        let launcher = "/Users/t/.local/bin/claude";
+        let current = "/Users/t/.local/share/claude/versions/2.0.0";
+        let fs = fs_of(&e, &[(launcher, current)]);
+        let plain = item_of(&fs, OLD_VERSIONS, version);
+        assert_ne!(
+            check(&fs, &plain),
+            Outcome::Skip(Skip::RuleNoLongerClaims),
+            "a plain old version is still claimed"
+        );
+        let mut e2 = e.clone();
+        e2.retain(|(p, _)| p != version);
+        e2.push((version.to_owned(), md(false, 104, 2, 7, 200)));
+        let fs2 = fs_of(&e2, &[(launcher, current)]);
+        assert_eq!(
+            check(&fs2, &item_of(&fs2, OLD_VERSIONS, version)),
+            Outcome::Skip(Skip::RuleNoLongerClaims)
+        );
+    }
+
+    #[test]
+    fn no_protected_root_is_walked_without_a_second_name() {
+        let fs = world();
+        assert_eq!(check(&fs, &item_of(&fs, CACHES, COM_A)), Outcome::Clear);
+        assert!(
+            !fs.read_log().iter().any(|p| p.starts_with("/Users/t/.ssh")),
+            "{:?}",
+            fs.read_log()
         );
     }
 

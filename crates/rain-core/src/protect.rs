@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
+use std::sync::OnceLock;
 
 use rain_platform::{Platform, PlatformError, Root};
 
@@ -128,6 +129,9 @@ pub struct ProtectList {
     /// it are. A user supplied root equal to or inside it is refused.
     claude_home: NormalizedPattern,
     claude_home_identity: Option<(u64, u64)>,
+    /// #115: `(dev, ino)` of the protected files that have a second name,
+    /// read once per run. `None` when the walk could not finish.
+    linked: OnceLock<Option<BTreeSet<(u64, u64)>>>,
 }
 
 impl ProtectList {
@@ -147,7 +151,48 @@ impl ProtectList {
                 normalized,
             },
             claude_home_identity: None,
+            linked: OnceLock::new(),
         })
+    }
+
+    /// #115: `(dev, ino)` of the files under the protected roots that have
+    /// more than one name. Read once per run, by a walk that does not follow
+    /// links. `None` when the walk cannot finish (an unreadable entry, or more
+    /// than `budget` entries): then no entry with a second name is cleared.
+    pub fn linked_protected(&self, fs: &dyn Fs, budget: usize) -> Option<&BTreeSet<(u64, u64)>> {
+        self.linked
+            .get_or_init(|| self.walk_linked(fs, budget))
+            .as_ref()
+    }
+
+    fn walk_linked(&self, fs: &dyn Fs, budget: usize) -> Option<BTreeSet<(u64, u64)>> {
+        let mut found = BTreeSet::new();
+        let mut pending: Vec<PathBuf> = self.patterns.iter().map(|p| p.literal.clone()).collect();
+        let mut read = 0usize;
+        while let Some(path) = pending.pop() {
+            let meta = match fs.symlink_metadata(&path) {
+                Ok(meta) => meta,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => return None,
+            };
+            if meta.is_symlink {
+                continue;
+            }
+            if !meta.is_dir {
+                if meta.nlink > 1 {
+                    found.insert((meta.dev, meta.ino));
+                }
+                continue;
+            }
+            for child in fs.read_dir(&path).ok()? {
+                read += 1;
+                if read > budget {
+                    return None;
+                }
+                pending.push(child.path);
+            }
+        }
+        Some(found)
     }
 
     /// Records the `(dev, ino)` of every protected path that exists, so a
@@ -306,6 +351,7 @@ impl ProtectList {
             user_data_identities: BTreeMap::new(),
             claude_home: self.claude_home.clone(),
             claude_home_identity: self.claude_home_identity,
+            linked: OnceLock::new(),
         }
     }
 
@@ -328,6 +374,7 @@ impl ProtectList {
                     normalized: normalize(&Path::new(home).join(CLAUDE_HOME_REL)),
                 },
                 claude_home_identity: None,
+                linked: OnceLock::new(),
             },
             Err(e) => panic!("bad user data text: {e}"),
         }
