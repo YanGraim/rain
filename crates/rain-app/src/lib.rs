@@ -9,6 +9,7 @@ use rain_core::model::{ItemId, Risk, ScanReport};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 
 /// Pedido do comando `clean`: só os IDs aceitos pelo usuário.
@@ -224,6 +225,14 @@ pub fn clean(
         code,
         text: format!("{}{text}", offer.appeared_text()),
     })
+}
+
+/// Roda `f` contra a máquina de verdade, no idioma do sistema.
+pub fn with_env<T>(f: impl FnOnce(&Env, &Catalog) -> Result<T, AppError>) -> Result<T, AppError> {
+    let catalog = Catalog::for_locale(rain_cli::detect_locale())
+        .map_err(|e| AppError::Failed(e.to_string()))?;
+    rain_cli::with_real_env(&catalog, PathBuf::from("/"), |env| f(env, &catalog))
+        .map_err(|e| failed(&e, &catalog))?
 }
 
 fn failed(e: &CliError, catalog: &Catalog) -> AppError {

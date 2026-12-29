@@ -14,6 +14,7 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 tauri = { version = "2", features = [] }
+rain-app = { path = "../../../crates/rain-app" }
 
 [lints.rust]
 unsafe_code = "forbid"

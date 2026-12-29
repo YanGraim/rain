@@ -439,6 +439,28 @@ fn real_platform(catalog: &Catalog) -> Result<Box<dyn Platform>, CliError> {
     ))
 }
 
+/// Runs `f` with the real disk, clock, platform and tools. The CLI and the
+/// app both read the machine through here.
+pub fn with_real_env<T>(
+    catalog: &Catalog,
+    cwd: PathBuf,
+    f: impl FnOnce(&Env) -> T,
+) -> Result<T, CliError> {
+    let platform = real_platform(catalog)?;
+    let home = platform
+        .resolve(Root::Home)
+        .map_err(|e| CliError::Runtime(home_error_message(&e, catalog)))?;
+    let tools = tools::PlatformTools::new(home);
+    let env = Env {
+        platform: platform.as_ref(),
+        fs: &StdFs,
+        clock: &SystemClock,
+        tools: &tools,
+        cwd,
+    };
+    Ok(f(&env))
+}
+
 pub fn main_entry() -> anyhow::Result<ExitCode> {
     // FR-011: installed before any work so an early Ctrl+C still yields 130.
     let cancel = install_cancel_handler()?;
@@ -457,23 +479,11 @@ pub fn main_entry() -> anyhow::Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     };
     let cwd = std::env::current_dir()?;
-    let result = real_platform(&catalog).and_then(|platform| {
-        let home = platform
-            .resolve(Root::Home)
-            .map_err(|e| CliError::Runtime(home_error_message(&e, &catalog)))?;
-        let tools = tools::PlatformTools::new(home);
-        let env = Env {
-            platform: platform.as_ref(),
-            fs: &StdFs,
-            clock: &SystemClock,
-            tools: &tools,
-            cwd,
-        };
-        match &command {
-            Command::Scan(scan) => scan_output(scan, &env, &catalog, &cancel),
-            Command::Clean(clean) => clean_output(clean, &env, &catalog, &cancel),
-        }
-    });
+    let result = with_real_env(&catalog, cwd, |env| match &command {
+        Command::Scan(scan) => scan_output(scan, env, &catalog, &cancel),
+        Command::Clean(clean) => clean_output(clean, env, &catalog, &cancel),
+    })
+    .and_then(|outcome| outcome);
     match result {
         Ok(text) => {
             print!("{text}");
