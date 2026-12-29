@@ -10,11 +10,16 @@ fn shell_json(file: &str) -> serde_json::Value {
 }
 
 #[test]
-fn the_window_may_only_call_scan_plan_and_clean() {
+fn the_window_may_only_call_scan_plan_clean_and_cancel() {
     let capability = shell_json("capabilities/default.json");
     assert_eq!(
         capability["permissions"],
-        serde_json::json!(["allow-scan", "allow-plan", "allow-clean"])
+        serde_json::json!([
+            "allow-scan",
+            "allow-plan",
+            "allow-clean",
+            "allow-cancel-scan"
+        ])
     );
 }
 

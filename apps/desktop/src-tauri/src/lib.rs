@@ -2,7 +2,7 @@
 //! safe. The window sends ids, never paths.
 
 use rain_app::{AppError, CleanRequest, CleanResponse, PlanRequest, PlanResponse, ScanResponse};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use tauri::State;
 
@@ -16,12 +16,23 @@ impl Session {
     }
 }
 
+/// Outside the session lock, so it can be set while a scan holds it.
+#[derive(Default)]
+struct CancelScan(AtomicBool);
+
+#[tauri::command]
+fn cancel_scan(cancel: State<'_, CancelScan>) {
+    cancel.0.store(true, Ordering::SeqCst);
+}
+
 #[tauri::command(async)]
-fn scan(session: State<'_, Session>) -> Result<ScanResponse, AppError> {
+fn scan(
+    session: State<'_, Session>,
+    cancel: State<'_, CancelScan>,
+) -> Result<ScanResponse, AppError> {
+    cancel.0.store(false, Ordering::SeqCst);
     let mut session = session.lock();
-    rain_app::with_env(|env, catalog| {
-        rain_app::scan(&mut session, env, catalog, &AtomicBool::new(false))
-    })
+    rain_app::with_env(|env, catalog| rain_app::scan(&mut session, env, catalog, &cancel.0))
 }
 
 #[tauri::command(async)]
@@ -44,11 +55,12 @@ fn clean(session: State<'_, Session>, request: CleanRequest) -> Result<CleanResp
     })
 }
 
-/// Starts the window with the three commands.
+/// Starts the window with its four commands.
 pub fn run() {
     tauri::Builder::default()
         .manage(Session::default())
-        .invoke_handler(tauri::generate_handler![scan, plan, clean])
+        .manage(CancelScan::default())
+        .invoke_handler(tauri::generate_handler![scan, plan, clean, cancel_scan])
         .run(tauri::generate_context!())
         .expect("error while running the Rain window");
 }
