@@ -11,3 +11,10 @@ rain-cli = { path = "../rain-cli" }
 rain-core = { path = "../rain-core" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+# Fakes and throwaway homes for tests only: never in the normal graph
+# (scripts/check-release-features.sh checks it).
+[dev-dependencies]
+rain-core = { path = "../rain-core", features = ["testing"] }
+rain-platform = { path = "../rain-platform", features = ["testing"] }
+tempfile = "3"

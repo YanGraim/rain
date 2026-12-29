@@ -8,10 +8,12 @@ mod output;
 mod tools;
 mod trash;
 
-pub use args::{CleanArgs, ScanArgs};
+pub use args::{CleanArgs, ScanArgs, DEFAULT_MIN_AGE_DAYS};
 use args::{Command, InvalidPath, OutsideHome};
 pub use clean_run::{offer, real_run, Offer};
+pub use locale::detect as detect_locale;
 use output::escape_for_terminal;
+pub use output::render_json;
 use rain_core::clock::Clock;
 use rain_core::fs::{Fs, StdFs};
 use rain_core::messages::{Catalog, MessageKey};
@@ -385,7 +387,7 @@ fn report_text(report: &ScanReport, json: bool, catalog: &Catalog) -> Result<Str
 
 /// The text written to stderr for `e`. Anything taken from the command
 /// line or the disk was escaped when the error was built (FR-010).
-fn error_message(e: &CliError, catalog: &Catalog) -> String {
+pub fn error_message(e: &CliError, catalog: &Catalog) -> String {
     match e {
         CliError::Usage(msg) | CliError::Runtime(msg) | CliError::TrashDenied(msg) => msg.clone(),
         CliError::Finished { text, .. } => text.clone(),

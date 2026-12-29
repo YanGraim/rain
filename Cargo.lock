@@ -355,8 +355,10 @@ version = "0.1.0"
 dependencies = [
  "rain-cli",
  "rain-core",
+ "rain-platform",
  "serde",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]
