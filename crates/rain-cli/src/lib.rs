@@ -8,10 +8,12 @@ mod output;
 mod tools;
 mod trash;
 
-pub use args::{CleanArgs, ScanArgs};
+pub use args::{CleanArgs, ScanArgs, DEFAULT_MIN_AGE_DAYS};
 use args::{Command, InvalidPath, OutsideHome};
 pub use clean_run::{offer, real_run, Offer};
+pub use locale::detect as detect_locale;
 use output::escape_for_terminal;
+pub use output::render_json;
 use rain_core::clock::Clock;
 use rain_core::fs::{Fs, StdFs};
 use rain_core::messages::{Catalog, MessageKey};
@@ -241,28 +243,12 @@ fn clean_output(
     if ids.is_empty() {
         return Ok(format!("{}\n", catalog.get(MessageKey::CleanNothing)));
     }
-    let home = env
-        .platform
-        .resolve(Root::Home)
-        .map_err(|e| CliError::Runtime(home_error_message(&e, catalog)))?;
-    let protect = ProtectList::builtin(env.platform)
-        .map_err(|e| CliError::Runtime(protect_error_message(&e, catalog)))?
-        .with_identities(env.fs);
-    let ctx = BuildContext {
-        fs: env.fs,
-        protect: &protect,
-        clock: env.clock,
-        home: &home,
-    };
-    // A dry run: what needs a confirmation is marked, not asked for.
-    let selection = Selection {
-        ids,
-        ..Selection::default()
-    };
-    // Primeiro uso: an item that cannot be planned is left out with its
-    // reason; the others are still shown and can still be cleaned.
-    let (plan, skipped) = Plan::build_partial(&report, &selection, Confirmations::Preview, &ctx)
-        .map_err(|e| CliError::Runtime(plan_error_message(&e, &report, catalog)))?;
+    let Preview {
+        plan,
+        skipped,
+        protect,
+        home,
+    } = preview_plan(env, catalog, &report, ids)?;
     if args.dry_run {
         // The items shown are recorded so a real run may move them (ADR 0006 §6).
         clean_run::record_dry_run(env, &plan);
@@ -296,8 +282,55 @@ fn clean_output(
     )
 }
 
+/// What a preview shows, and what a real run of it needs.
+pub struct Preview {
+    pub plan: Plan,
+    /// Items left out of the plan, each with its reason.
+    pub skipped: Vec<Skipped>,
+    pub protect: ProtectList,
+    pub home: PathBuf,
+}
+
+/// Plans `ids` of `report` against the built-in protect list. Nothing is
+/// moved, and a confirmation is only marked as pending, not asked for.
+pub fn preview_plan(
+    env: &Env,
+    catalog: &Catalog,
+    report: &ScanReport,
+    ids: Vec<ItemId>,
+) -> Result<Preview, CliError> {
+    let home = env
+        .platform
+        .resolve(Root::Home)
+        .map_err(|e| CliError::Runtime(home_error_message(&e, catalog)))?;
+    let protect = ProtectList::builtin(env.platform)
+        .map_err(|e| CliError::Runtime(protect_error_message(&e, catalog)))?
+        .with_identities(env.fs);
+    let ctx = BuildContext {
+        fs: env.fs,
+        protect: &protect,
+        clock: env.clock,
+        home: &home,
+    };
+    // A dry run: what needs a confirmation is marked, not asked for.
+    let selection = Selection {
+        ids,
+        ..Selection::default()
+    };
+    // Primeiro uso: an item that cannot be planned is left out with its
+    // reason; the others are still shown and can still be cleaned.
+    let (plan, skipped) = Plan::build_partial(report, &selection, Confirmations::Preview, &ctx)
+        .map_err(|e| CliError::Runtime(plan_error_message(&e, report, catalog)))?;
+    Ok(Preview {
+        plan,
+        skipped,
+        protect,
+        home,
+    })
+}
+
 /// An item id as the JSON report prints it: 16 hexadecimal digits.
-fn parse_item_id(raw: &str, catalog: &Catalog) -> Result<ItemId, CliError> {
+pub fn parse_item_id(raw: &str, catalog: &Catalog) -> Result<ItemId, CliError> {
     if raw.len() == 16 && raw.bytes().all(|b| b.is_ascii_hexdigit()) {
         if let Ok(n) = u64::from_str_radix(raw, 16) {
             return Ok(ItemId(n));
@@ -345,7 +378,7 @@ fn plan_error_message(e: &PlanError, report: &ScanReport, catalog: &Catalog) -> 
 }
 
 /// One line per item left out of a plan, each with its reason.
-fn skipped_lines(skipped: &[Skipped], report: &ScanReport, catalog: &Catalog) -> String {
+pub fn skipped_lines(skipped: &[Skipped], report: &ScanReport, catalog: &Catalog) -> String {
     skipped
         .iter()
         .map(|s| format!("{}\n", plan_error_message(&s.reason, report, catalog)))
@@ -385,7 +418,7 @@ fn report_text(report: &ScanReport, json: bool, catalog: &Catalog) -> Result<Str
 
 /// The text written to stderr for `e`. Anything taken from the command
 /// line or the disk was escaped when the error was built (FR-010).
-fn error_message(e: &CliError, catalog: &Catalog) -> String {
+pub fn error_message(e: &CliError, catalog: &Catalog) -> String {
     match e {
         CliError::Usage(msg) | CliError::Runtime(msg) | CliError::TrashDenied(msg) => msg.clone(),
         CliError::Finished { text, .. } => text.clone(),
@@ -406,6 +439,28 @@ fn real_platform(catalog: &Catalog) -> Result<Box<dyn Platform>, CliError> {
     ))
 }
 
+/// Runs `f` with the real disk, clock, platform and tools. The CLI and the
+/// app both read the machine through here.
+pub fn with_real_env<T>(
+    catalog: &Catalog,
+    cwd: PathBuf,
+    f: impl FnOnce(&Env) -> T,
+) -> Result<T, CliError> {
+    let platform = real_platform(catalog)?;
+    let home = platform
+        .resolve(Root::Home)
+        .map_err(|e| CliError::Runtime(home_error_message(&e, catalog)))?;
+    let tools = tools::PlatformTools::new(home);
+    let env = Env {
+        platform: platform.as_ref(),
+        fs: &StdFs,
+        clock: &SystemClock,
+        tools: &tools,
+        cwd,
+    };
+    Ok(f(&env))
+}
+
 pub fn main_entry() -> anyhow::Result<ExitCode> {
     // FR-011: installed before any work so an early Ctrl+C still yields 130.
     let cancel = install_cancel_handler()?;
@@ -424,23 +479,11 @@ pub fn main_entry() -> anyhow::Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     };
     let cwd = std::env::current_dir()?;
-    let result = real_platform(&catalog).and_then(|platform| {
-        let home = platform
-            .resolve(Root::Home)
-            .map_err(|e| CliError::Runtime(home_error_message(&e, &catalog)))?;
-        let tools = tools::PlatformTools::new(home);
-        let env = Env {
-            platform: platform.as_ref(),
-            fs: &StdFs,
-            clock: &SystemClock,
-            tools: &tools,
-            cwd,
-        };
-        match &command {
-            Command::Scan(scan) => scan_output(scan, &env, &catalog, &cancel),
-            Command::Clean(clean) => clean_output(clean, &env, &catalog, &cancel),
-        }
-    });
+    let result = with_real_env(&catalog, cwd, |env| match &command {
+        Command::Scan(scan) => scan_output(scan, env, &catalog, &cancel),
+        Command::Clean(clean) => clean_output(clean, env, &catalog, &cancel),
+    })
+    .and_then(|outcome| outcome);
     match result {
         Ok(text) => {
             print!("{text}");
