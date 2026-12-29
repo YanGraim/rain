@@ -8,7 +8,9 @@ mod output;
 mod tools;
 mod trash;
 
-use args::{CleanArgs, Command, InvalidPath, OutsideHome, ScanArgs};
+pub use args::{CleanArgs, ScanArgs};
+use args::{Command, InvalidPath, OutsideHome};
+pub use clean_run::{offer, real_run, Offer};
 use output::escape_for_terminal;
 use rain_core::clock::Clock;
 use rain_core::fs::{Fs, StdFs};
@@ -88,7 +90,7 @@ pub struct Env<'a> {
 /// Validates `args` (FR-008, FR-009), builds the context and runs the
 /// planner. Usage errors are checked before anything is read from disk
 /// beyond the given paths.
-fn run_scan(
+pub fn run_scan(
     args: &ScanArgs,
     env: &Env,
     catalog: &Catalog,
