@@ -68,3 +68,16 @@ impl Sandbox {
         self.platform.root = true;
     }
 }
+
+/// The id of the first scanned item whose path contains `part`.
+pub fn id_of(report: &serde_json::Value, part: &str) -> String {
+    report["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["path"].as_str().unwrap().contains(part))
+        .unwrap_or_else(|| panic!("no item at {part}: {report}"))["id"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
