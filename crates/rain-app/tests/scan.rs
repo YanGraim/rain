@@ -39,3 +39,41 @@ fn scan_as_root_is_refused() {
     let out = scan(&mut session, &s.env(), &s.catalog, &AtomicBool::new(false));
     assert!(matches!(out, Err(rain_app::AppError::Failed(_))));
 }
+
+#[test]
+fn a_cancelled_scan_says_so_and_leaves_nothing_to_plan() {
+    let s = sandbox();
+    let mut session = Session::default();
+    let out = scan(&mut session, &s.env(), &s.catalog, &AtomicBool::new(true));
+    assert!(matches!(out, Err(rain_app::AppError::Cancelled)));
+    let request = rain_app::PlanRequest {
+        ids: vec!["0000000000000000".into()],
+    };
+    let plan = rain_app::plan(&mut session, &s.env(), &s.catalog, &request);
+    assert!(matches!(plan, Err(rain_app::AppError::NoScan)));
+}
+
+#[test]
+fn scan_returns_the_texts_the_screen_shows() {
+    let s = sandbox();
+    // Claude Code history is user data: measured and only informed.
+    std::fs::create_dir_all(s.home.join(".claude/projects")).unwrap();
+    std::fs::write(s.home.join(".claude/projects/p.jsonl"), b"x").unwrap();
+    let mut session = Session::default();
+    let out = scan(&mut session, &s.env(), &s.catalog, &AtomicBool::new(false)).unwrap();
+
+    for rule in out.report["rules"].as_array().unwrap() {
+        let key = rule["consequence_key"].as_str().unwrap();
+        let text = &out.consequences[key];
+        assert!(
+            !text.is_empty() && !text.contains("{size}"),
+            "{key}: {text}"
+        );
+    }
+    let unmanaged = out.report["unmanaged"].as_array().unwrap();
+    assert!(!unmanaged.is_empty());
+    for entry in unmanaged {
+        let key = entry["key"].as_str().unwrap();
+        assert!(!out.user_data[key].is_empty(), "{key} has no label");
+    }
+}

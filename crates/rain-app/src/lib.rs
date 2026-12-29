@@ -6,6 +6,7 @@
 use rain_cli::{CliError, Env, Preview, ScanArgs, DEFAULT_MIN_AGE_DAYS};
 use rain_core::messages::{Catalog, MessageKey};
 use rain_core::model::{ItemId, Risk, ScanReport};
+use rain_core::size::format_decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -29,6 +30,8 @@ pub struct CleanRequest {
 pub enum AppError {
     /// O core parou; a mensagem já vem localizada e escapada.
     Failed(String),
+    /// O usuário cancelou o scan.
+    Cancelled,
     /// Não houve scan nesta janela (ou ele já foi usado).
     NoScan,
     /// Não é o ID de um item do último scan.
@@ -50,12 +53,18 @@ pub struct Session {
     shown: Option<Preview>,
 }
 
-/// A resposta de `scan`: o JSON v2 da CLI, sem mudança, e o nome amigável de
-/// cada `name_key` para a tela agrupar.
+/// A resposta de `scan`: o JSON v2 da CLI, sem mudança, e os textos do
+/// catálogo que a tela mostra, cada um pela chave que o JSON usa.
 #[derive(Debug, Serialize)]
 pub struct ScanResponse {
     pub report: Value,
     pub names: BTreeMap<String, String>,
+    /// Por `consequence_key`.
+    pub consequences: BTreeMap<String, String>,
+    /// Por `unmanaged[].key`: o que é cada dado do usuário.
+    pub user_data: BTreeMap<String, String>,
+    /// `en`, `es` ou `pt-BR`: o idioma desses textos.
+    pub locale: &'static str,
 }
 
 /// O scan da tela: todas as regras, sem caminho do usuário.
@@ -76,8 +85,10 @@ pub fn scan(
 ) -> Result<ScanResponse, AppError> {
     session.last_scan = None;
     session.shown = None;
-    let report =
-        rain_cli::run_scan(&scan_args(), env, catalog, cancel).map_err(|e| failed(&e, catalog))?;
+    let report = rain_cli::run_scan(&scan_args(), env, catalog, cancel).map_err(|e| match e {
+        CliError::Cancelled => AppError::Cancelled,
+        e => failed(&e, catalog),
+    })?;
     let json = rain_cli::render_json(&report).map_err(|e| AppError::Failed(e.to_string()))?;
     let response = ScanResponse {
         report: serde_json::from_str(&json).map_err(|e| AppError::Failed(e.to_string()))?,
@@ -89,6 +100,27 @@ pub fn scan(
                 (r.name_key.to_owned(), name.to_owned())
             })
             .collect(),
+        consequences: report
+            .rules
+            .iter()
+            .map(|r| {
+                let text = catalog
+                    .text(r.consequence_key)
+                    .unwrap_or(r.consequence_key)
+                    .replace("{size}", &format_decimal(r.allocated_bytes));
+                (r.consequence_key.to_owned(), text)
+            })
+            .collect(),
+        user_data: report
+            .unmanaged
+            .iter()
+            .map(|u| {
+                let key = format!("userdata.{}", u.id);
+                let label = catalog.text(&key).unwrap_or(u.id);
+                (u.id.to_owned(), label.to_owned())
+            })
+            .collect(),
+        locale: rain_cli::detect_locale().tag(),
     };
     session.last_scan = Some(report);
     Ok(response)
