@@ -57,8 +57,7 @@ fn a_cancelled_scan_says_so_and_leaves_nothing_to_plan() {
 fn scan_returns_the_texts_the_screen_shows() {
     let s = sandbox();
     // Claude Code history is user data: measured and only informed.
-    std::fs::create_dir_all(s.home.join(".claude/projects")).unwrap();
-    std::fs::write(s.home.join(".claude/projects/p.jsonl"), b"x").unwrap();
+    common::write(&s.home.join(".claude/projects/p.jsonl"));
     let mut session = Session::default();
     let out = scan(&mut session, &s.env(), &s.catalog, &AtomicBool::new(false)).unwrap();
 
