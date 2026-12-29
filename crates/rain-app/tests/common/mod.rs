@@ -24,7 +24,8 @@ pub fn write(p: &Path) {
     std::fs::write(p, vec![b'x'; 4096]).unwrap();
 }
 
-/// Low risk: a log folder. Medium: the Go module cache. Protected: `~/.ssh`.
+/// Low risk: a log folder. Medium: the Go module cache. High: an Xcode archive.
+/// Protected: `~/.ssh`.
 pub fn sandbox() -> Sandbox {
     // The system temp dir sits behind `/private` and is refused as a home.
     let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/app-e2e");
@@ -40,6 +41,7 @@ pub fn sandbox() -> Sandbox {
     write(&home.join("Library/Logs/app/run.log"));
     write(&home.join("go/pkg/mod/cache/x"));
     write(&home.join(".ssh/id_ed25519"));
+    write(&home.join("Library/Developer/Xcode/Archives/2024-01-01/App.xcarchive/blob"));
     Sandbox {
         platform: FakePlatform {
             home: Some(home.clone()),

@@ -4,8 +4,8 @@
 //! (`rain_cli`).
 
 use rain_cli::{CliError, Env, Preview, ScanArgs, DEFAULT_MIN_AGE_DAYS};
-use rain_core::messages::Catalog;
-use rain_core::model::{ItemId, ScanReport};
+use rain_core::messages::{Catalog, MessageKey};
+use rain_core::model::{ItemId, Risk, ScanReport};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -16,7 +16,10 @@ use std::sync::atomic::AtomicBool;
 #[derive(Debug, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct CleanRequest {
-    pub accepted_ids: Vec<u64>,
+    pub accepted_ids: Vec<String>,
+    /// Os itens `medium` e `high` que o usuário confirmou, um a um.
+    #[serde(default)]
+    pub confirmed_ids: Vec<String>,
 }
 
 /// Por que um comando foi recusado. A tela recebe o tipo e o detalhe.
@@ -30,6 +33,12 @@ pub enum AppError {
     /// Não é o ID de um item do último scan.
     UnknownId(String),
     NothingSelected,
+    /// Nenhum plano foi mostrado (ou ele já foi usado).
+    NoPlanShown,
+    /// Não é o ID de um item do plano mostrado.
+    NotInPlan(String),
+    /// Item `medium` ou `high` sem a própria confirmação.
+    NeedsConfirmation(String),
 }
 
 /// O que a tela já viu nesta janela.
@@ -136,6 +145,85 @@ pub fn plan(
         session.shown = Some(preview);
     }
     Ok(response)
+}
+
+/// O resumo da limpeza; `code` é o mesmo código de saída da CLI (0 é ok).
+#[derive(Debug, Serialize)]
+pub struct CleanResponse {
+    pub code: u8,
+    pub text: String,
+}
+
+/// Move para a Lixeira os itens aceitos do plano mostrado. Qualquer ID fora
+/// dele, ou `medium`/`high` sem confirmação, recusa o pedido inteiro.
+pub fn clean(
+    session: &mut Session,
+    env: &Env,
+    catalog: &Catalog,
+    cancel: &AtomicBool,
+    request: &CleanRequest,
+) -> Result<CleanResponse, AppError> {
+    // `real_run` não é chamado como root: o sudo é recusado antes de tudo.
+    if env.platform.is_root_user() {
+        return Err(AppError::Failed(
+            catalog.get(MessageKey::RunningAsRoot).to_owned(),
+        ));
+    }
+    let shown = session.shown.as_ref().ok_or(AppError::NoPlanShown)?;
+    if request.accepted_ids.is_empty() {
+        return Err(AppError::NothingSelected);
+    }
+    let mut accepted = Vec::with_capacity(request.accepted_ids.len());
+    for raw in &request.accepted_ids {
+        let item = rain_cli::parse_item_id(raw, catalog)
+            .ok()
+            .and_then(|id| shown.plan.items.iter().find(|i| i.id == id))
+            .ok_or_else(|| AppError::NotInPlan(raw.clone()))?;
+        let confirmed = request
+            .confirmed_ids
+            .iter()
+            .any(|c| rain_cli::parse_item_id(c, catalog).is_ok_and(|c| c == item.id));
+        if item.risk != Risk::Low && !confirmed {
+            return Err(AppError::NeedsConfirmation(raw.clone()));
+        }
+        accepted.push(item.id);
+    }
+
+    // O plano vale uma vez: depois disto é preciso um novo scan.
+    let (Some(shown), Some(report)) = (session.shown.take(), session.last_scan.take()) else {
+        return Err(AppError::NoPlanShown);
+    };
+    let offer = rain_cli::offer(
+        env,
+        catalog,
+        &report,
+        &shown.skipped,
+        &shown.plan,
+        &shown.home,
+    )
+    .map_err(|e| failed(&e, catalog))?;
+    let outcome = rain_cli::real_run(
+        env,
+        catalog,
+        cancel,
+        &report,
+        &shown.protect,
+        &shown.home,
+        &offer,
+        &shown.skipped,
+        DEFAULT_MIN_AGE_DAYS,
+        Vec::new(),
+        &accepted,
+    );
+    let (code, text) = match outcome {
+        Ok(text) => (0, text),
+        Err(CliError::Finished { code, text }) => (code, text),
+        Err(e) => return Err(failed(&e, catalog)),
+    };
+    Ok(CleanResponse {
+        code,
+        text: format!("{}{text}", offer.appeared_text()),
+    })
 }
 
 fn failed(e: &CliError, catalog: &Catalog) -> AppError {
